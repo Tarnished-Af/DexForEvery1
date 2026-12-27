@@ -24,6 +24,10 @@ pub const MSG_SCREEN_POWER: u8 = 0x21;
 pub const MSG_REQUEST_KEYFRAME: u8 = 0x22;
 pub const MSG_PING: u8 = 0x30;
 pub const MSG_PONG: u8 = 0x31;
+pub const MSG_FILE_BEGIN: u8 = 0x40;
+pub const MSG_FILE_CHUNK: u8 = 0x41;
+pub const MSG_FILE_END: u8 = 0x42;
+pub const MSG_FILE_ACK: u8 = 0x43;
 pub const MSG_BYE: u8 = 0xFF;
 
 #[derive(Debug, Serialize)]
@@ -74,6 +78,26 @@ pub struct WelcomeMsg {
     pub audio_channels: u32,
     #[serde(default)]
     pub message: String,
+}
+
+pub fn encode_frame_bytes(msg_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(msg_type);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn decode_frame_bytes(raw: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+    if raw.len() < 5 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short frame"));
+    }
+    let msg_type = raw[0];
+    let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+    if len != raw.len() - 5 || len > MAX_PAYLOAD {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "mismatched frame len"));
+    }
+    Ok((msg_type, raw[5..].to_vec()))
 }
 
 pub fn write_frame<W: Write>(w: &mut W, msg_type: u8, payload: &[u8]) -> io::Result<()> {

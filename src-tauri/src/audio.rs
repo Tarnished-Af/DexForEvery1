@@ -1,14 +1,15 @@
+use crate::crypto::{StreamCipher, NONCE_AUD0};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use std::collections::VecDeque;
-use std::io::Read;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Plays incoming 48 kHz 16-bit signed LE stereo PCM from AUD0 over WASAPI (cpal).
+/// Plays incoming encrypted 48 kHz 16-bit signed LE stereo PCM from AUD0 over WASAPI (cpal).
 pub fn spawn_audio_thread(
     mut stream: TcpStream,
+    media_key: [u8; 32],
     stop: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -18,30 +19,30 @@ pub fn spawn_audio_thread(
         let enabled_cb = enabled.clone();
 
         let _cpal_stream = start_output_stream(ring_cb, enabled_cb);
+        let mut cipher = StreamCipher::new(&media_key, NONCE_AUD0);
 
-        let mut hdr = [0u8; 12];
-        let mut buf = Vec::new();
         while !stop.load(Ordering::Relaxed) {
-            if stream.read_exact(&mut hdr).is_err() {
-                break;
+            let plain = match cipher.read_encrypted(&mut stream) {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            if plain.len() < 12 {
+                continue;
             }
-            let len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-            if len == 0 || len > 256 * 1024 {
-                break;
-            }
-            buf.resize(len, 0);
-            if stream.read_exact(&mut buf).is_err() {
-                break;
+            let len = u32::from_be_bytes([plain[8], plain[9], plain[10], plain[11]]) as usize;
+            if len == 0 || plain.len() < 12 + len {
+                continue;
             }
             if !enabled.load(Ordering::Relaxed) {
                 continue;
             }
+            let pcm = &plain[12..12 + len];
             let mut q = ring.lock().unwrap();
-            // Cap buffer to ~120 ms (48000 * 2 * 0.12 = 11520 samples) so latency never drifts.
+            // Cap buffer to ~120 ms so latency never drifts.
             while q.len() > 11520 {
                 q.pop_front();
             }
-            for chunk in buf.chunks_exact(2) {
+            for chunk in pcm.chunks_exact(2) {
                 q.push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
             }
         }

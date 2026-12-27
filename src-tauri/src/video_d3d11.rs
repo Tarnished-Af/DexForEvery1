@@ -1,8 +1,10 @@
+use crate::crypto::{StreamCipher, NONCE_VID0};
 use crate::protocol::{
-    encode_key_event, encode_mouse_button, encode_mouse_move, encode_mouse_scroll, write_frame,
-    MSG_BYE, MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE, MSG_MOUSE_SCROLL, MSG_SCREEN_POWER,
+    encode_key_event, encode_mouse_button, encode_mouse_move, encode_mouse_scroll, MSG_BYE,
+    MSG_FILE_BEGIN, MSG_FILE_CHUNK, MSG_FILE_END, MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE,
+    MSG_MOUSE_SCROLL, MSG_SCREEN_POWER,
 };
-use std::io::Read;
+use crate::session::CtrlWriter;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,14 +14,15 @@ pub struct VideoSessionParams {
     pub height: u32,
     pub codec: String,
     pub fullscreen: bool,
-    pub ctrl_writer: Arc<Mutex<TcpStream>>,
+    pub media_key: [u8; 32],
+    pub ctrl_writer: Arc<Mutex<CtrlWriter>>,
     pub stop: Arc<AtomicBool>,
     pub decoded_fps_x10: Arc<AtomicU32>,
     pub audio_enabled: Arc<AtomicBool>,
     pub screen_off: Arc<AtomicBool>,
 }
 
-/// Spawns the native video decoder + Win32/D3D11 display & Remote Desktop top bar.
+/// Spawns the native D3D11VA video decoder + Win32/D3D11 display & Remote Desktop top bar.
 pub fn spawn_video_session(
     vid_stream: TcpStream,
     params: VideoSessionParams,
@@ -32,15 +35,9 @@ pub fn spawn_video_session(
         #[cfg(not(windows))]
         {
             let mut stream = vid_stream;
-            let mut hdr = [0u8; 13];
-            let mut buf = Vec::new();
+            let mut cipher = StreamCipher::new(&params.media_key, NONCE_VID0);
             while !params.stop.load(Ordering::Relaxed) {
-                if stream.read_exact(&mut hdr).is_err() {
-                    break;
-                }
-                let len = u32::from_be_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]) as usize;
-                buf.resize(len, 0);
-                if stream.read_exact(&mut buf).is_err() {
+                if cipher.read_encrypted(&mut stream).is_err() {
                     break;
                 }
             }
@@ -49,10 +46,12 @@ pub fn spawn_video_session(
                 &encode_mouse_button,
                 &encode_mouse_move,
                 &encode_mouse_scroll,
-                &write_frame,
             );
             let _ = (
                 MSG_BYE,
+                MSG_FILE_BEGIN,
+                MSG_FILE_CHUNK,
+                MSG_FILE_END,
                 MSG_KEY_EVENT,
                 MSG_MOUSE_BUTTON,
                 MSG_MOUSE_MOVE,
@@ -68,8 +67,8 @@ mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::fs::{self, File};
-    use std::io::BufWriter;
-    use std::ptr;
+    use std::io::{BufWriter, Read};
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use windows::core::{w, Interface};
@@ -96,6 +95,7 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
@@ -105,74 +105,31 @@ mod win_impl {
         HHOOK, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
         PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
         SW_HIDE, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
-
-    // Minimal FFmpeg C FFI (linked from FFMPEG_DIR\lib via build.rs).
-    const AV_CODEC_ID_H264: i32 = 27;
-    const AV_CODEC_ID_HEVC: i32 = 173;
-    const AV_PIX_FMT_BGRA: i32 = 28;
-    const SWS_FAST_BILINEAR: i32 = 1;
 
     const BAR_W: i32 = 584;
     const BAR_H: i32 = 38;
     const BAR_Y: i32 = 8;
+    const BAR_SLOTS: i32 = 8;
 
     #[repr(C)]
-    struct AVCodec {
+    struct DexDecoder {
         _priv: [u8; 0],
-    }
-    #[repr(C)]
-    struct AVCodecContext {
-        _priv: [u8; 0],
-    }
-    #[repr(C)]
-    struct AVPacket {
-        _priv: [u8; 0],
-    }
-    #[repr(C)]
-    struct SwsContext {
-        _priv: [u8; 0],
-    }
-    #[repr(C)]
-    struct AVFrame {
-        data: [*mut u8; 8],
-        linesize: [i32; 8],
-        extended_data: *mut *mut u8,
-        width: i32,
-        height: i32,
-        nb_samples: i32,
-        format: i32,
     }
 
     extern "C" {
-        fn avcodec_find_decoder(id: i32) -> *const AVCodec;
-        fn avcodec_alloc_context3(codec: *const AVCodec) -> *mut AVCodecContext;
-        fn avcodec_open2(avctx: *mut AVCodecContext, codec: *const AVCodec, options: *mut *mut c_void) -> i32;
-        fn avcodec_free_context(avctx: *mut *mut AVCodecContext);
-        fn avcodec_send_packet(avctx: *mut AVCodecContext, avpkt: *const AVPacket) -> i32;
-        fn avcodec_receive_frame(avctx: *mut AVCodecContext, frame: *mut AVFrame) -> i32;
-        fn av_packet_alloc() -> *mut AVPacket;
-        fn av_packet_free(pkt: *mut *mut AVPacket);
-        fn av_new_packet(pkt: *mut AVPacket, size: i32) -> i32;
-        fn av_packet_unref(pkt: *mut AVPacket);
-        fn av_frame_alloc() -> *mut AVFrame;
-        fn av_frame_free(frame: *mut *mut AVFrame);
-        fn sws_getContext(
-            src_w: i32, src_h: i32, src_fmt: i32,
-            dst_w: i32, dst_h: i32, dst_fmt: i32,
-            flags: i32, src_f: *mut c_void, dst_f: *mut c_void, param: *const f64,
-        ) -> *mut SwsContext;
-        fn sws_scale(
-            c: *mut SwsContext,
-            src_slice: *const *const u8, src_stride: *const i32,
-            src_slice_y: i32, src_slice_h: i32,
-            dst: *const *mut u8, dst_stride: *const i32,
+        fn dex_dec_create(is_h264: i32, dst_w: i32, dst_h: i32) -> *mut DexDecoder;
+        fn dex_dec_decode(
+            d: *mut DexDecoder,
+            nal: *const u8,
+            nal_len: i32,
+            out_bgra: *mut u8,
         ) -> i32;
-        fn sws_freeContext(c: *mut SwsContext);
+        fn dex_dec_free(d: *mut DexDecoder);
     }
 
     struct BgraFrame {
@@ -196,14 +153,13 @@ mod win_impl {
         audio_enabled: Arc<AtomicBool>,
         screen_off: Arc<AtomicBool>,
         screenshot_req: Arc<AtomicBool>,
-        ctrl: Arc<Mutex<TcpStream>>,
+        ctrl: Arc<Mutex<CtrlWriter>>,
         stop: Arc<AtomicBool>,
     }
 
-    // Global state for the optional WH_KEYBOARD_LL keybind-capture hook (active only while Keys=ON & DeX focused).
     static HOOK_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
-    static HOOK_CTRL: Mutex<Option<Arc<Mutex<TcpStream>>>> = Mutex::new(None);
+    static HOOK_CTRL: Mutex<Option<Arc<Mutex<CtrlWriter>>>> = Mutex::new(None);
 
     pub fn run_video_window(mut vid_stream: TcpStream, params: VideoSessionParams) {
         let (tx, rx) = mpsc::sync_channel::<BgraFrame>(2);
@@ -211,118 +167,55 @@ mod win_impl {
         let codec_name = params.codec.clone();
         let target_w = params.width;
         let target_h = params.height;
+        let media_key = params.media_key;
         let fps_counter = params.decoded_fps_x10.clone();
 
+        // Encrypted VID0 -> D3D11VA hardware decoder (with sw fallback) -> BGRA render channel
         let dec_thread = std::thread::spawn(move || unsafe {
-            let codec_id = if codec_name.eq_ignore_ascii_case("h264") {
-                AV_CODEC_ID_H264
-            } else {
-                AV_CODEC_ID_HEVC
-            };
-            let codec = avcodec_find_decoder(codec_id);
-            if codec.is_null() {
+            let is_h264 = if codec_name.eq_ignore_ascii_case("h264") { 1 } else { 0 };
+            let dec = dex_dec_create(is_h264, target_w as i32, target_h as i32);
+            if dec.is_null() {
                 stop_dec.store(true, Ordering::Relaxed);
                 return;
             }
-            let mut ctx = avcodec_alloc_context3(codec);
-            if ctx.is_null() || avcodec_open2(ctx, codec, ptr::null_mut()) < 0 {
-                if !ctx.is_null() {
-                    avcodec_free_context(&mut ctx);
-                }
-                stop_dec.store(true, Ordering::Relaxed);
-                return;
-            }
-            let mut pkt = av_packet_alloc();
-            let mut frame = av_frame_alloc();
-            let mut sws: *mut SwsContext = ptr::null_mut();
-            let mut last_fmt = -1;
-            let mut last_w = 0;
-            let mut last_h = 0;
 
-            let mut hdr = [0u8; 13];
-            let mut nal = Vec::new();
+            let mut cipher = StreamCipher::new(&media_key, NONCE_VID0);
             let mut frames_in_window = 0u32;
             let mut fps_start = Instant::now();
 
             while !stop_dec.load(Ordering::Relaxed) {
-                if vid_stream.read_exact(&mut hdr).is_err() {
-                    break;
+                let plain = match cipher.read_encrypted(&mut vid_stream) {
+                    Ok(p) => p,
+                    Err(_) => break,
+                };
+                if plain.len() < 13 {
+                    continue;
                 }
-                let len = u32::from_be_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]) as usize;
-                if len == 0 || len > 4 * 1024 * 1024 {
-                    break;
+                let nal_len = u32::from_be_bytes([plain[9], plain[10], plain[11], plain[12]]) as usize;
+                if nal_len == 0 || plain.len() < 13 + nal_len {
+                    continue;
                 }
-                nal.resize(len, 0);
-                if vid_stream.read_exact(&mut nal).is_err() {
-                    break;
-                }
-
-                if av_new_packet(pkt, len as i32) < 0 {
-                    break;
-                }
-                let pkt_data_ptr = *(pkt as *const *mut u8).add(3);
-                ptr::copy_nonoverlapping(nal.as_ptr(), pkt_data_ptr, len);
-
-                if avcodec_send_packet(ctx, pkt) >= 0 {
-                    while avcodec_receive_frame(ctx, frame) >= 0 {
-                        let fw = (*frame).width;
-                        let fh = (*frame).height;
-                        let ffmt = (*frame).format;
-                        if fw <= 0 || fh <= 0 {
-                            continue;
-                        }
-                        if sws.is_null() || ffmt != last_fmt || fw != last_w || fh != last_h {
-                            if !sws.is_null() {
-                                sws_freeContext(sws);
-                            }
-                            sws = sws_getContext(
-                                fw, fh, ffmt,
-                                target_w as i32, target_h as i32, AV_PIX_FMT_BGRA,
-                                SWS_FAST_BILINEAR, ptr::null_mut(), ptr::null_mut(), ptr::null(),
-                            );
-                            last_fmt = ffmt;
-                            last_w = fw;
-                            last_h = fh;
-                        }
-                        if !sws.is_null() {
-                            let mut bgra = vec![0u8; (target_w * target_h * 4) as usize];
-                            let dst_ptrs = [bgra.as_mut_ptr()];
-                            let dst_strides = [(target_w * 4) as i32];
-                            let src_ptrs: [*const u8; 8] = (*frame).data.map(|p| p as *const u8);
-                            sws_scale(
-                                sws,
-                                src_ptrs.as_ptr(),
-                                (*frame).linesize.as_ptr(),
-                                0,
-                                fh,
-                                dst_ptrs.as_ptr(),
-                                dst_strides.as_ptr(),
-                            );
-                            let _ = tx.try_send(BgraFrame {
-                                width: target_w,
-                                height: target_h,
-                                data: bgra,
-                            });
-                            frames_in_window += 1;
-                            let elapsed = fps_start.elapsed().as_secs_f32();
-                            if elapsed >= 1.0 {
-                                let fps_x10 = ((frames_in_window as f32 / elapsed) * 10.0) as u32;
-                                fps_counter.store(fps_x10, Ordering::Relaxed);
-                                frames_in_window = 0;
-                                fps_start = Instant::now();
-                            }
-                        }
+                let nal = &plain[13..13 + nal_len];
+                let mut bgra = vec![0u8; (target_w * target_h * 4) as usize];
+                let res = dex_dec_decode(dec, nal.as_ptr(), nal_len as i32, bgra.as_mut_ptr());
+                if res > 0 {
+                    let _ = tx.try_send(BgraFrame {
+                        width: target_w,
+                        height: target_h,
+                        data: bgra,
+                    });
+                    frames_in_window += 1;
+                    let elapsed = fps_start.elapsed().as_secs_f32();
+                    if elapsed >= 1.0 {
+                        let fps_x10 = ((frames_in_window as f32 / elapsed) * 10.0) as u32;
+                        fps_counter.store(fps_x10, Ordering::Relaxed);
+                        frames_in_window = 0;
+                        fps_start = Instant::now();
                     }
                 }
-                av_packet_unref(pkt);
             }
 
-            if !sws.is_null() {
-                sws_freeContext(sws);
-            }
-            av_frame_free(&mut frame);
-            av_packet_free(&mut pkt);
-            avcodec_free_context(&mut ctx);
+            dex_dec_free(dec);
             stop_dec.store(true, Ordering::Relaxed);
         });
 
@@ -379,6 +272,9 @@ mod win_impl {
                     return;
                 }
             };
+
+            // Accept drag-and-drop files onto the DeX window -> /sdcard/Download/DexForEvery1/
+            DragAcceptFiles(hwnd, true);
 
             let bar_x = (screen_w - BAR_W) / 2;
             let bar_hwnd = CreateWindowExW(
@@ -445,7 +341,6 @@ mod win_impl {
             }
             let _ = ShowWindow(hwnd, SW_SHOW);
 
-            // Install low-level keyboard hook (only forwards when Keys=ON and DeX window is active).
             HOOK_MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
             *HOOK_CTRL.lock().unwrap() = Some(params.ctrl_writer.clone());
@@ -461,7 +356,6 @@ mod win_impl {
                         DispatchMessageW(&msg);
                     }
 
-                    // Auto-hide / reveal Remote Desktop top bar when cursor hits top-center edge.
                     update_top_bar(&mut *state_ptr, screen_w);
 
                     if let Ok(frame) = rx.try_recv() {
@@ -511,6 +405,52 @@ mod win_impl {
         let _ = dec_thread.join();
     }
 
+    fn send_dropped_files(paths: Vec<PathBuf>, ctrl: Arc<Mutex<CtrlWriter>>, stop: Arc<AtomicBool>) {
+        std::thread::spawn(move || {
+            let mut chunk = vec![0u8; 256 * 1024];
+            for path in paths {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(meta) = fs::metadata(&path) else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+                let Ok(mut f) = File::open(&path) else { continue };
+                let header = serde_json::json!({ "name": name, "size": meta.len() }).to_string();
+                if let Ok(mut w) = ctrl.lock() {
+                    if w.send(MSG_FILE_BEGIN, header.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                let mut ok = true;
+                while !stop.load(Ordering::Relaxed) {
+                    match f.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut w) = ctrl.lock() {
+                                if w.send(MSG_FILE_CHUNK, &chunk[..n]).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Ok(mut w) = ctrl.lock() {
+                        let _ = w.send(MSG_FILE_END, &[]);
+                    }
+                }
+            }
+        });
+    }
+
     unsafe fn update_top_bar(st: &mut WindowState, screen_w: i32) {
         if st.bar_hwnd.0.is_null() {
             return;
@@ -553,7 +493,7 @@ mod win_impl {
     }
 
     fn save_screenshot_png(frame: &BgraFrame) {
-        let mut dir = dirs::picture_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let mut dir = dirs::picture_dir().unwrap_or_else(|| PathBuf::from("."));
         dir.push("DexForEvery1");
         let _ = fs::create_dir_all(&dir);
         let ts = SystemTime::now()
@@ -567,7 +507,6 @@ mod win_impl {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let Ok(mut writer) = enc.write_header() else { return };
-        // Convert BGRA -> RGBA
         let mut rgba = frame.data.clone();
         for px in rgba.chunks_exact_mut(4) {
             px.swap(0, 2);
@@ -634,27 +573,27 @@ mod win_impl {
 
     fn vk_to_android_keycode(vk: u32) -> u32 {
         match vk {
-            0x08 => 67,  // Backspace
-            0x09 => 61,  // Tab
-            0x0D => 66,  // Enter
-            0x10 => 59,  // Shift
-            0x11 => 113, // Ctrl
-            0x12 => 57,  // Alt
-            0x1B => 111, // Escape
-            0x20 => 62,  // Space
-            0x21 => 92,  // Page Up
-            0x22 => 93,  // Page Down
-            0x23 => 123, // End
-            0x24 => 122, // Home
-            0x25 => 21,  // Left
-            0x26 => 19,  // Up
-            0x27 => 22,  // Right
-            0x28 => 20,  // Down
-            0x2E => 112, // Delete
+            0x08 => 67,
+            0x09 => 61,
+            0x0D => 66,
+            0x10 => 59,
+            0x11 => 113,
+            0x12 => 57,
+            0x1B => 111,
+            0x20 => 62,
+            0x21 => 92,
+            0x22 => 93,
+            0x23 => 123,
+            0x24 => 122,
+            0x25 => 21,
+            0x26 => 19,
+            0x27 => 22,
+            0x28 => 20,
+            0x2E => 112,
             0x30..=0x39 => 7 + (vk - 0x30),
             0x41..=0x5A => 29 + (vk - 0x41),
-            0x5B => 117, // Left Win -> META_LEFT
-            0x5C => 118, // Right Win -> META_RIGHT
+            0x5B => 117,
+            0x5C => 118,
             0x70..=0x7B => 131 + (vk - 0x70),
             0xBA => 74,
             0xBB => 70,
@@ -674,13 +613,13 @@ mod win_impl {
     unsafe fn current_metastate() -> u32 {
         let mut meta = 0u32;
         if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 1 | 64; // META_SHIFT_ON | META_SHIFT_LEFT_ON
+            meta |= 1 | 64;
         }
         if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 2 | 16; // META_ALT_ON | META_ALT_LEFT_ON
+            meta |= 2 | 16;
         }
         if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 4096 | 8192; // META_CTRL_ON | META_CTRL_LEFT_ON
+            meta |= 4096 | 8192;
         }
         meta
     }
@@ -721,12 +660,10 @@ mod win_impl {
                 let vk = kb.vkCode;
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
                 let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
-                // Ctrl+Alt+Pause/Break releases keybind capture immediately.
                 if down && vk == 0x13 && (current_metastate() & (2 | 4096)) == (2 | 4096) {
                     HOOK_CAPTURE.store(false, Ordering::Relaxed);
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
-                // Intercept system keys (Win, Alt+Tab, Alt+F4) so they go straight to Samsung DeX.
                 let is_win = vk == 0x5B || vk == 0x5C;
                 let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                 let is_alt_combo = alt_down && (vk == 0x09 || vk == 0x73);
@@ -739,8 +676,8 @@ mod win_impl {
                         let payload = encode_key_event(if down { 1 } else { 0 }, kc, meta, 0);
                         if let Ok(guard) = HOOK_CTRL.lock() {
                             if let Some(ref ctrl) = *guard {
-                                if let Ok(mut s) = ctrl.lock() {
-                                    let _ = write_frame(&mut *s, MSG_KEY_EVENT, &payload);
+                                if let Ok(mut w) = ctrl.lock() {
+                                    let _ = w.send(MSG_KEY_EVENT, &payload);
                                 }
                             }
                         }
@@ -751,9 +688,6 @@ mod win_impl {
         }
         CallNextHookEx(None, code, wparam, lparam)
     }
-
-    // 8 equal slots across BAR_W (560 / 8 = 70 px each)
-    const BAR_SLOTS: i32 = 8;
 
     unsafe extern "system" fn bar_wnd_proc(
         hwnd: HWND,
@@ -777,7 +711,6 @@ mod win_impl {
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
-                    // Frosted dark glass base (BGR: #161A22) + subtle border
                     let bg = CreateSolidBrush(COLORREF(0x00221A16));
                     let full = RECT { left: 0, top: 0, right: BAR_W, bottom: BAR_H };
                     FillRect(hdc, &full, bg);
@@ -828,9 +761,9 @@ mod win_impl {
                         let pill_color = if i == 7 {
                             if hovered { Some(COLORREF(0x004444EF)) } else { Some(COLORREF(0x00322E8C)) }
                         } else if active {
-                            Some(COLORREF(0x00E67525)) // Vibrant One UI blue (BGR)
+                            Some(COLORREF(0x00E67525))
                         } else if hovered {
-                            Some(COLORREF(0x003D342C)) // Subtle glass hover highlight
+                            Some(COLORREF(0x003D342C))
                         } else {
                             None
                         };
@@ -866,9 +799,7 @@ mod win_impl {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let slot = (x / (BAR_W / BAR_SLOTS)).clamp(0, BAR_SLOTS - 1);
                     match slot {
-                        0 => {
-                            st.bar_pinned = !st.bar_pinned;
-                        }
+                        0 => st.bar_pinned = !st.bar_pinned,
                         1 => {
                             let next = !HOOK_CAPTURE.load(Ordering::Relaxed);
                             HOOK_CAPTURE.store(next, Ordering::Relaxed);
@@ -881,24 +812,20 @@ mod win_impl {
                         3 => {
                             let next = !st.screen_off.load(Ordering::Relaxed);
                             st.screen_off.store(next, Ordering::Relaxed);
-                            if let Ok(mut s) = st.ctrl.lock() {
-                                let _ = write_frame(&mut *s, MSG_SCREEN_POWER, &[if next { 0 } else { 1 }]);
+                            if let Ok(mut w) = st.ctrl.lock() {
+                                let _ = w.send(MSG_SCREEN_POWER, &[if next { 0 } else { 1 }]);
                             }
                         }
-                        4 => {
-                            st.screenshot_req.store(true, Ordering::Relaxed);
-                        }
+                        4 => st.screenshot_req.store(true, Ordering::Relaxed),
                         5 => {
                             let _ = ShowWindow(st.main_hwnd, SW_MINIMIZE);
                         }
-                        6 => {
-                            toggle_fullscreen(st.main_hwnd, st);
-                        }
+                        6 => toggle_fullscreen(st.main_hwnd, st),
                         7 => {
                             st.stop.store(true, Ordering::Relaxed);
-                            if let Ok(mut s) = st.ctrl.lock() {
-                                let _ = write_frame(&mut *s, MSG_BYE, &[]);
-                                let _ = s.shutdown(std::net::Shutdown::Both);
+                            if let Ok(mut w) = st.ctrl.lock() {
+                                let _ = w.send(MSG_BYE, &[]);
+                                w.shutdown();
                             }
                         }
                         _ => {}
@@ -923,24 +850,42 @@ mod win_impl {
             let st = &mut *ptr;
             match msg {
                 WM_SETCURSOR => {
-                    // Hide Windows cursor over DeX canvas so only the native Samsung DeX cursor shows.
                     if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                         SetCursor(None);
                         return LRESULT(1);
                     }
                 }
+                WM_DROPFILES => {
+                    let hdrop = HDROP(wparam.0 as *mut c_void);
+                    let count = DragQueryFileW(hdrop, u32::MAX, None);
+                    let mut paths = Vec::new();
+                    for i in 0..count {
+                        let len = DragQueryFileW(hdrop, i, None) as usize;
+                        if len > 0 {
+                            let mut buf = vec![0u16; len + 1];
+                            DragQueryFileW(hdrop, i, Some(&mut buf));
+                            let s = String::from_utf16_lossy(&buf[..len]);
+                            paths.push(PathBuf::from(s));
+                        }
+                    }
+                    DragFinish(hdrop);
+                    if !paths.is_empty() {
+                        send_dropped_files(paths, st.ctrl.clone(), st.stop.clone());
+                    }
+                    return LRESULT(0);
+                }
                 WM_CLOSE | WM_DESTROY => {
                     st.stop.store(true, Ordering::Relaxed);
-                    if let Ok(mut s) = st.ctrl.lock() {
-                        let _ = write_frame(&mut *s, MSG_BYE, &[]);
-                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    if let Ok(mut w) = st.ctrl.lock() {
+                        let _ = w.send(MSG_BYE, &[]);
+                        w.shutdown();
                     }
                 }
                 WM_MOUSEMOVE => {
                     let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
                     let payload = encode_mouse_move(x, y, st.buttons);
-                    if let Ok(mut s) = st.ctrl.lock() {
-                        let _ = write_frame(&mut *s, MSG_MOUSE_MOVE, &payload);
+                    if let Ok(mut w) = st.ctrl.lock() {
+                        let _ = w.send(MSG_MOUSE_MOVE, &payload);
                     }
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
@@ -959,16 +904,16 @@ mod win_impl {
                     }
                     let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
                     let payload = encode_mouse_button(down, btn, x, y);
-                    if let Ok(mut s) = st.ctrl.lock() {
-                        let _ = write_frame(&mut *s, MSG_MOUSE_BUTTON, &payload);
+                    if let Ok(mut w) = st.ctrl.lock() {
+                        let _ = w.send(MSG_MOUSE_BUTTON, &payload);
                     }
                 }
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                     let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
                     let payload = encode_mouse_scroll(x, y, 0, delta);
-                    if let Ok(mut s) = st.ctrl.lock() {
-                        let _ = write_frame(&mut *s, MSG_MOUSE_SCROLL, &payload);
+                    if let Ok(mut w) = st.ctrl.lock() {
+                        let _ = w.send(MSG_MOUSE_SCROLL, &payload);
                     }
                 }
                 WM_KEYDOWN | WM_KEYUP => {
@@ -982,8 +927,8 @@ mod win_impl {
                         let action = if msg == WM_KEYDOWN { 1 } else { 0 };
                         let meta = current_metastate();
                         let payload = encode_key_event(action, kc, meta, 0);
-                        if let Ok(mut s) = st.ctrl.lock() {
-                            let _ = write_frame(&mut *s, MSG_KEY_EVENT, &payload);
+                        if let Ok(mut w) = st.ctrl.lock() {
+                            let _ = w.send(MSG_KEY_EVENT, &payload);
                         }
                     }
                 }

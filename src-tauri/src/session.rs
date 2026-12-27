@@ -1,19 +1,44 @@
 use crate::audio::spawn_audio_thread;
 use crate::clipboard;
+use crate::crypto::{handshake_client, StreamCipher, NONCE_CTRL_C2S, NONCE_CTRL_S2C};
 use crate::protocol::{
-    decode_hex_16, read_frame, write_frame, HelloMsg, WelcomeMsg, MSG_BYE, MSG_CLIPBOARD_SET,
-    MSG_HELLO, MSG_PING, MSG_PONG, MSG_REQUEST_KEYFRAME, MSG_SCREEN_POWER, MSG_WELCOME,
-    PROTOCOL_VERSION, ROLE_AUD0, ROLE_CTRL, ROLE_VID0,
+    decode_frame_bytes, decode_hex_16, encode_frame_bytes, HelloMsg, WelcomeMsg, MSG_BYE,
+    MSG_CLIPBOARD_SET, MSG_FILE_ACK, MSG_HELLO, MSG_PING, MSG_PONG, MSG_REQUEST_KEYFRAME,
+    MSG_SCREEN_POWER, MSG_WELCOME, PROTOCOL_VERSION, ROLE_AUD0, ROLE_CTRL, ROLE_VID0,
 };
 use crate::tokens::TokenStore;
 use crate::video_d3d11::{spawn_video_session, VideoSessionParams};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+
+/// Thread-safe encrypted CTRL writer (keeps the AES-256-GCM send sequence strictly ordered).
+pub struct CtrlWriter {
+    stream: TcpStream,
+    cipher: StreamCipher,
+}
+
+impl CtrlWriter {
+    pub fn new(stream: TcpStream, key: &[u8; 32]) -> Self {
+        Self {
+            stream,
+            cipher: StreamCipher::new(key, NONCE_CTRL_C2S),
+        }
+    }
+
+    pub fn send(&mut self, msg_type: u8, payload: &[u8]) -> io::Result<()> {
+        let plain = encode_frame_bytes(msg_type, payload);
+        self.cipher.write_encrypted(&mut self.stream, &plain)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConnectConfig {
@@ -72,7 +97,7 @@ pub struct ConnectResult {
 
 pub struct ActiveSession {
     pub stop: Arc<AtomicBool>,
-    pub ctrl_writer: Arc<Mutex<TcpStream>>,
+    pub ctrl_writer: Arc<Mutex<CtrlWriter>>,
     pub audio_enabled: Arc<AtomicBool>,
     pub state: Arc<Mutex<SessionState>>,
 }
@@ -103,8 +128,8 @@ impl SessionManager {
         if let Some(a) = active {
             a.stop.store(true, Ordering::Relaxed);
             if let Ok(mut w) = a.ctrl_writer.lock() {
-                let _ = write_frame(&mut *w, MSG_BYE, &[]);
-                let _ = w.shutdown(std::net::Shutdown::Both);
+                let _ = w.send(MSG_BYE, &[]);
+                w.shutdown();
             }
         }
     }
@@ -112,7 +137,7 @@ impl SessionManager {
     pub fn set_screen_off(&self, off: bool) {
         if let Some(a) = self.active.lock().unwrap().as_ref() {
             if let Ok(mut w) = a.ctrl_writer.lock() {
-                let _ = write_frame(&mut *w, MSG_SCREEN_POWER, &[if off { 0 } else { 1 }]);
+                let _ = w.send(MSG_SCREEN_POWER, &[if off { 0 } else { 1 }]);
             }
             a.state.lock().unwrap().screen_off = off;
         }
@@ -128,7 +153,7 @@ impl SessionManager {
     pub fn request_keyframe(&self) {
         if let Some(a) = self.active.lock().unwrap().as_ref() {
             if let Ok(mut w) = a.ctrl_writer.lock() {
-                let _ = write_frame(&mut *w, MSG_REQUEST_KEYFRAME, &[]);
+                let _ = w.send(MSG_REQUEST_KEYFRAME, &[]);
             }
         }
     }
@@ -159,6 +184,29 @@ impl SessionManager {
             };
         }
 
+        // End-to-end ECDH P-256 handshake before sending any PIN, token, or media.
+        let keys = match handshake_client(&mut ctrl) {
+            Ok(k) => k,
+            Err(e) => {
+                return ConnectResult {
+                    status: "error".into(),
+                    message: format!("Encrypted handshake failed: {e}"),
+                }
+            }
+        };
+
+        let mut ctrl_reader = match ctrl.try_clone() {
+            Ok(s) => s,
+            Err(e) => {
+                return ConnectResult {
+                    status: "error".into(),
+                    message: format!("Failed to clone CTRL socket: {e}"),
+                }
+            }
+        };
+        let mut writer = CtrlWriter::new(ctrl, &keys.c2s_key);
+        let mut recv_cipher = StreamCipher::new(&keys.s2c_key, NONCE_CTRL_S2C);
+
         let (client_id, saved_token) = {
             let t = self.tokens.lock().unwrap();
             (t.client_id.clone(), t.get(&cfg.host))
@@ -180,19 +228,22 @@ impl SessionManager {
             audio: cfg.audio,
         };
         let hello_bytes = serde_json::to_vec(&hello).unwrap();
-        if write_frame(&mut ctrl, MSG_HELLO, &hello_bytes).is_err() {
+        if writer.send(MSG_HELLO, &hello_bytes).is_err() {
             return ConnectResult {
                 status: "error".into(),
-                message: "Failed to send HELLO".into(),
+                message: "Failed to send encrypted HELLO".into(),
             };
         }
 
-        let (mtype, payload) = match read_frame(&mut ctrl) {
+        let (mtype, payload) = match recv_cipher
+            .read_encrypted(&mut ctrl_reader)
+            .and_then(|raw| decode_frame_bytes(&raw))
+        {
             Ok(v) => v,
             Err(e) => {
                 return ConnectResult {
                     status: "error".into(),
-                    message: format!("Handshake failed: {e}"),
+                    message: format!("Encrypted handshake failed: {e}"),
                 }
             }
         };
@@ -266,23 +317,13 @@ impl SessionManager {
             None
         };
 
-        let _ = ctrl.set_read_timeout(Some(Duration::from_secs(3)));
-        let ctrl_reader = match ctrl.try_clone() {
-            Ok(s) => s,
-            Err(e) => {
-                return ConnectResult {
-                    status: "error".into(),
-                    message: format!("Failed to clone CTRL socket: {e}"),
-                }
-            }
-        };
-
+        let _ = ctrl_reader.set_read_timeout(Some(Duration::from_secs(4)));
         if cfg.screen_off {
-            let _ = write_frame(&mut ctrl, MSG_SCREEN_POWER, &[0]);
+            let _ = writer.send(MSG_SCREEN_POWER, &[0]);
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let ctrl_writer = Arc::new(Mutex::new(ctrl));
+        let ctrl_writer = Arc::new(Mutex::new(writer));
         let audio_enabled = Arc::new(AtomicBool::new(aud_sock.is_some()));
         let screen_off_flag = Arc::new(AtomicBool::new(cfg.screen_off));
         let decoded_fps_x10 = Arc::new(AtomicU32::new(0));
@@ -302,7 +343,6 @@ impl SessionManager {
 
         let _ = app.emit("dex4e1://session", state.lock().unwrap().clone());
 
-        // Start native video window + Remote Desktop top bar + decoder thread
         let _vid_handle = spawn_video_session(
             vid,
             VideoSessionParams {
@@ -310,6 +350,7 @@ impl SessionManager {
                 height: welcome.height,
                 codec: welcome.codec,
                 fullscreen: cfg.fullscreen,
+                media_key: keys.media_key,
                 ctrl_writer: ctrl_writer.clone(),
                 stop: stop.clone(),
                 decoded_fps_x10: decoded_fps_x10.clone(),
@@ -318,12 +359,11 @@ impl SessionManager {
             },
         );
 
-        // Start optional WASAPI audio thread
         if let Some(a) = aud_sock {
-            let _aud_handle = spawn_audio_thread(a, stop.clone(), audio_enabled.clone());
+            let _aud_handle = spawn_audio_thread(a, keys.media_key, stop.clone(), audio_enabled.clone());
         }
 
-        // Start Windows -> Phone clipboard watcher thread
+        // Windows -> Phone clipboard watcher thread
         let stop_clip = stop.clone();
         let writer_clip = ctrl_writer.clone();
         let last_clip_sent = Arc::new(Mutex::new(String::new()));
@@ -342,7 +382,7 @@ impl SessionManager {
                                 *guard = text.clone();
                                 drop(guard);
                                 if let Ok(mut w) = writer_clip.lock() {
-                                    let _ = write_frame(&mut *w, MSG_CLIPBOARD_SET, text.as_bytes());
+                                    let _ = w.send(MSG_CLIPBOARD_SET, text.as_bytes());
                                 }
                             }
                         }
@@ -351,7 +391,7 @@ impl SessionManager {
             }
         });
 
-        // Start PING/PONG RTT + phone->PC clipboard + status emitter thread
+        // Encrypted PING/PONG RTT + phone->PC clipboard + file ACK loop
         let stop_ping = stop.clone();
         let writer_ping = ctrl_writer.clone();
         let state_ping = state.clone();
@@ -360,17 +400,19 @@ impl SessionManager {
         let screen_ping = screen_off_flag.clone();
         let app_ping = app.clone();
         std::thread::spawn(move || {
-            let mut reader = ctrl_reader;
             let origin = Instant::now();
             while !stop_ping.load(Ordering::Relaxed) {
                 let sent_us = origin.elapsed().as_micros() as i64;
                 if let Ok(mut w) = writer_ping.lock() {
-                    if write_frame(&mut *w, MSG_PING, &sent_us.to_be_bytes()).is_err() {
+                    if w.send(MSG_PING, &sent_us.to_be_bytes()).is_err() {
                         break;
                     }
                 }
                 loop {
-                    match read_frame(&mut reader) {
+                    let frame = recv_cipher
+                        .read_encrypted(&mut ctrl_reader)
+                        .and_then(|raw| decode_frame_bytes(&raw));
+                    match frame {
                         Ok((MSG_PONG, data)) if data.len() == 8 => {
                             let echoed = i64::from_be_bytes(data.try_into().unwrap());
                             let rtt = (origin.elapsed().as_micros() as i64 - echoed) as f32 / 1000.0;
@@ -390,6 +432,7 @@ impl SessionManager {
                                 }
                             }
                         }
+                        Ok((MSG_FILE_ACK, _)) => {}
                         Ok((MSG_BYE, _)) => {
                             stop_ping.store(true, Ordering::Relaxed);
                             break;

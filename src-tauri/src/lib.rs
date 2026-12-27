@@ -1,5 +1,6 @@
 mod audio;
 mod clipboard;
+mod crypto;
 mod discovery;
 mod protocol;
 mod session;

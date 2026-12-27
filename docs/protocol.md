@@ -30,8 +30,10 @@ Both repos release on different schedules, so every connection starts with a ver
 }
 ```
 
-## Pairing & Trust
+## Pairing, Lock Check & End-to-End Encryption
 
+- **Unlocked phone required:** `DexServer` checks `KeyguardManager.isDeviceLocked()` and omits `VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED`, refusing connections while the phone is locked.
+- **End-to-end encryption (safe on public Wi-Fi):** Right after the 4-byte `CTRL` tag, client and server exchange 65-byte uncompressed SEC1 **ECDH P-256** ephemeral public keys (`client_pub`, `server_pub`) and derive three 32-byte **AES-256-GCM** keys via SHA-256 (`DEX4E1-C2S`, `DEX4E1-S2C`, `DEX4E1-VID`). Every `CTRL`, `VID0`, and `AUD0` frame is encrypted with a 12-byte counter nonce (`u32 prefix || u64 seq_be`) and 16-byte GCM authentication tag (`[u32 ct_len_be][ciphertext || tag]`). PINs, tokens, video, audio, keystrokes, clipboard, and transferred files are never sent in plaintext.
 - On **Wi-Fi**, the server generates a random 4-digit PIN when listening starts and writes it to its status file for `DexButton` to display.
 - First time a PC connects, it sends `HELLO` without a `token` or `pin`. The phone replies `WELCOME` with `"status": "pin_required"`.
 - The user enters the 4-digit PIN in `DexForEvery1`. On a valid PIN, the phone generates a 32-byte hex `token`, saves `(client_id, token)` in `/data/adb/a36flagship/dex4e1_trusted.conf` (mode `0600`), and returns `token` in `WELCOME`.
@@ -128,6 +130,10 @@ Maximum `payload_len` is `1048576` (1 MiB).
 | `0x30` | `PING` | Client -> Phone | `i64 client_time_us` (8 B) |
 | `0x31` | `PONG` | Phone -> Client | `i64 client_time_us` echoed back (8 B) |
 | `0x32` | `STATS` | Phone -> Client | UTF-8 JSON (`battery`, `charging`, `encode_ms`, `dropped_frames`) |
+| `0x40` | `FILE_BEGIN` | Client -> Phone | UTF-8 JSON (`name`, `size`) — starts saving to `/sdcard/Download/DexForEvery1/` |
+| `0x41` | `FILE_CHUNK` | Client -> Phone | Raw file chunk bytes (up to 256 KiB) |
+| `0x42` | `FILE_END` | Client -> Phone | empty (0 B) — closes file and triggers MediaScanner |
+| `0x43` | `FILE_ACK` | Phone -> Client | UTF-8 JSON (`status`, `path`, `message`) |
 | `0xFF` | `BYE` | Bidirectional | empty (0 B) |
 
 Coordinates `(x, y)` are in virtual display pixels (`0 .. width-1`, `0 .. height-1`).
