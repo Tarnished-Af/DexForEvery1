@@ -115,7 +115,7 @@ mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::fs::{self, File};
-    use std::io::{BufWriter, Read, Write};
+    use std::io::{BufWriter, Read};
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -133,7 +133,9 @@ mod win_impl {
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
@@ -141,15 +143,15 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, LoadCursorW, PeekMessageW,
-        PostThreadMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-        SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HHOOK,
-        HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, WH_KEYBOARD_LL, WM_CLOSE,
-        WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, LoadCursorW,
+        PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE,
+        GWLP_USERDATA, HHOOK, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE,
+        SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW,
+        WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
         WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
@@ -188,23 +190,28 @@ mod win_impl {
         stop: Arc<AtomicBool>,
     }
 
-    #[derive(Clone, Copy)]
-    struct HookDiag {
-        vk: u32,
-        wparam: u32,
-        cap: bool,
-        fg: isize,
-        main: isize,
-        bar: isize,
-        swallowed: bool,
-    }
-
     static HOOK_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static HOOK_TOPBAR_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static HOOK_PID: AtomicU32 = AtomicU32::new(0);
     static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
     static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
     static HOOK_KEY_TX: Mutex<Option<mpsc::SyncSender<[u8; 10]>>> = Mutex::new(None);
-    static HOOK_DIAG_TX: Mutex<Option<mpsc::SyncSender<HookDiag>>> = Mutex::new(None);
+
+    unsafe fn force_focus(hwnd: HWND) {
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return;
+        }
+        let fg_tid = GetWindowThreadProcessId(fg, None);
+        let cur_tid = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != cur_tid {
+            let _ = AttachThreadInput(fg_tid, cur_tid, true.into());
+            let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(fg_tid, cur_tid, false.into());
+        } else {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 
     pub fn set_hook_capture(enabled: bool) {
         HOOK_CAPTURE.store(enabled, Ordering::Relaxed);
@@ -400,7 +407,7 @@ mod win_impl {
                 let x = ((screen_w - BAR_W) / 2).max(0);
                 let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(x, 0)));
                 let _ = bar_win.show();
-                let _ = SetForegroundWindow(hwnd);
+                force_focus(hwnd);
             }
 
             let (key_tx, key_rx) = mpsc::sync_channel::<[u8; 10]>(256);
@@ -418,22 +425,20 @@ mod win_impl {
             });
 
             HOOK_MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            HOOK_PID.store(GetCurrentProcessId(), Ordering::Relaxed);
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
             HOOK_MOD_BITS.store(0, Ordering::Relaxed);
             *HOOK_KEY_TX.lock().unwrap() = Some(key_tx);
 
-            let (diag_tx, diag_rx) = mpsc::sync_channel::<HookDiag>(128);
-            *HOOK_DIAG_TX.lock().unwrap() = Some(diag_tx);
-
             // Install WH_KEYBOARD_LL on a dedicated GetMessageW thread with zero rendering/sleep
             // so Windows never stalls or skips the hook under LowLevelHooksTimeout.
-            let (tid_tx, tid_rx) = mpsc::sync_channel::<(u32, bool)>(1);
+            let (tid_tx, tid_rx) = mpsc::sync_channel::<u32>(1);
             let hook_thread = std::thread::spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
                 let hmod = GetModuleHandleW(None).unwrap_or_default();
                 let kb_hook: Option<HHOOK> =
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0).ok();
-                let _ = tid_tx.send((tid, kb_hook.is_some()));
+                let _ = tid_tx.send(tid);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
@@ -443,28 +448,7 @@ mod win_impl {
                     let _ = UnhookWindowsHookEx(h);
                 }
             });
-            let (hook_tid, hook_ok) = tid_rx.recv().unwrap_or((0, false));
-            let init_main = HOOK_MAIN_HWND.load(Ordering::Relaxed);
-            let init_bar = HOOK_TOPBAR_HWND.load(Ordering::Relaxed);
-            let diag_thread = std::thread::spawn(move || {
-                let path = std::env::temp_dir().join("dex4e1-hook.log");
-                if let Ok(mut f) = File::create(&path) {
-                    let _ = writeln!(
-                        f,
-                        "init hook_ok={} tid={} main={:#x} bar={:#x}",
-                        hook_ok, hook_tid, init_main, init_bar
-                    );
-                    let _ = f.flush();
-                    while let Ok(ev) = diag_rx.recv() {
-                        let _ = writeln!(
-                            f,
-                            "vk={:#x} msg={:#x} cap={} fg={:#x} main={:#x} bar={:#x} swallowed={}",
-                            ev.vk, ev.wparam, ev.cap, ev.fg, ev.main, ev.bar, ev.swallowed
-                        );
-                        let _ = f.flush();
-                    }
-                }
-            });
+            let hook_tid = tid_rx.recv().unwrap_or(0);
 
             let mut last_frame: Option<BgraFrame> = None;
             let mut bar_visible = true;
@@ -497,7 +481,7 @@ mod win_impl {
 
                     // Handle window commands requested by the Fluent Pill Tauri buttons.
                     if params.topbar.focus_main_req.swap(false, Ordering::Relaxed) {
-                        let _ = SetForegroundWindow(hwnd);
+                        force_focus(hwnd);
                     }
                     if params.topbar.minimize_req.swap(false, Ordering::Relaxed) {
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -542,8 +526,16 @@ mod win_impl {
                     } else if bar_visible && bar_last_hover.elapsed() > Duration::from_millis(1800) {
                         bar_visible = false;
                         changed = true;
+                        let was_ours = {
+                            let mut fg_pid = 0u32;
+                            let _ = GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut fg_pid));
+                            fg_pid == HOOK_PID.load(Ordering::Relaxed)
+                        };
                         if let Some(bar_win) = params.app.get_webview_window("topbar") {
                             let _ = bar_win.hide();
+                        }
+                        if was_ours {
+                            force_focus(hwnd);
                         }
                     }
 
@@ -603,11 +595,10 @@ mod win_impl {
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
             HOOK_MAIN_HWND.store(0, Ordering::Relaxed);
             HOOK_TOPBAR_HWND.store(0, Ordering::Relaxed);
+            HOOK_PID.store(0, Ordering::Relaxed);
             HOOK_MOD_BITS.store(0, Ordering::Relaxed);
             *HOOK_KEY_TX.lock().unwrap() = None;
-            *HOOK_DIAG_TX.lock().unwrap() = None;
             let _ = key_thread.join();
-            let _ = diag_thread.join();
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
@@ -833,16 +824,17 @@ mod win_impl {
     }
 
     unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 {
-            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let vk = kb.vkCode;
-            let cap = HOOK_CAPTURE.load(Ordering::Relaxed);
-            let fg = GetForegroundWindow().0 as isize;
+        if code >= 0 && HOOK_CAPTURE.load(Ordering::Relaxed) {
+            let fg_hwnd = GetForegroundWindow();
+            let fg = fg_hwnd.0 as isize;
             let target = HOOK_MAIN_HWND.load(Ordering::Relaxed);
             let bar = HOOK_TOPBAR_HWND.load(Ordering::Relaxed);
-            let log_vk = matches!(vk, 0x5B | 0x5C | 0x09 | 0xA4 | 0xA5 | 0x12);
-            let mut swallowed = false;
-            if cap && target != 0 && (fg == target || (bar != 0 && fg == bar)) {
+            let my_pid = HOOK_PID.load(Ordering::Relaxed);
+            let mut fg_pid = 0u32;
+            let _ = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+            if target != 0 && (fg == target || (bar != 0 && fg == bar) || (my_pid != 0 && fg_pid == my_pid)) {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let vk = kb.vkCode;
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
                 let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
                 if down || up {
@@ -875,27 +867,9 @@ mod win_impl {
                                 let _ = tx.try_send(payload);
                             }
                         }
-                        swallowed = true;
+                        return LRESULT(1);
                     }
                 }
-            }
-            if log_vk {
-                if let Ok(guard) = HOOK_DIAG_TX.try_lock() {
-                    if let Some(ref tx) = *guard {
-                        let _ = tx.try_send(HookDiag {
-                            vk,
-                            wparam: wparam.0 as u32,
-                            cap,
-                            fg,
-                            main: target,
-                            bar,
-                            swallowed,
-                        });
-                    }
-                }
-            }
-            if swallowed {
-                return LRESULT(1);
             }
         }
         CallNextHookEx(None, code, wparam, lparam)
