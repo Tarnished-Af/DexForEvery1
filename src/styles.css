@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="mica-dark"] {
+  --bg: #111318;
+  --surface: rgba(28, 32, 41, 0.85);
+  --surface-elevated: rgba(38, 44, 56, 0.92);
+  --border: rgba(255, 255, 255, 0.09);
+  --fg: #f3f5f9;
+  --muted: #98a2b3;
+  --accent: #3b82f6;
+  --accent-fg: #ffffff;
+  --success: #22c55e;
+  --danger: #ef4444;
+}
+
+[data-theme="oneui-blue"] {
+  --bg: #0c1424;
+  --surface: rgba(18, 30, 54, 0.88);
+  --surface-elevated: rgba(24, 42, 76, 0.94);
+  --border: rgba(110, 168, 254, 0.18);
+  --fg: #eef4ff;
+  --muted: #8ea8d4;
+  --accent: #1259c3;
+  --accent-fg: #ffffff;
+  --success: #34d399;
+  --danger: #f87171;
+}
+
+[data-theme="amoled"] {
+  --bg: #000000;
+  --surface: #0c0c0f;
+  --surface-elevated: #15151a;
+  --border: rgba(255, 255, 255, 0.1);
+  --fg: #ffffff;
+  --muted: #8b8d98;
+  --accent: #6366f1;
+  --accent-fg: #ffffff;
+  --success: #22c55e;
+  --danger: #ef4444;
+}
+
+[data-theme="light"] {
+  --bg: #f3f5f9;
+  --surface: rgba(255, 255, 255, 0.92);
+  --surface-elevated: #ffffff;
+  --border: rgba(15, 23, 42, 0.1);
+  --fg: #0f172a;
+  --muted: #64748b;
+  --accent: #1259c3;
+  --accent-fg: #ffffff;
+  --success: #16a34a;
+  --danger: #dc2626;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
