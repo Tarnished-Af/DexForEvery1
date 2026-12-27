@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "DexForEvery1",
         "width": 860,
         "height": 540,
@@ -19,6 +20,21 @@
         "minHeight": 460,
         "resizable": true,
         "decorations": true
+      },
+      {
+        "label": "topbar",
+        "title": "DexForEvery1 Bar",
+        "url": "index.html#topbar",
+        "width": 700,
+        "height": 64,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "visible": false,
+        "focus": false
       }
     ],
     "security": {

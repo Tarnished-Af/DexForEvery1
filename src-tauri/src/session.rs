@@ -7,7 +7,7 @@ use crate::protocol::{
     MSG_SCREEN_POWER, MSG_WELCOME, PROTOCOL_VERSION, ROLE_AUD0, ROLE_CTRL, ROLE_VID0,
 };
 use crate::tokens::TokenStore;
-use crate::video_d3d11::{spawn_video_session, VideoSessionParams};
+use crate::video_d3d11::{set_hook_capture, spawn_video_session, TopBarControls, VideoSessionParams};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -99,6 +99,8 @@ pub struct ActiveSession {
     pub stop: Arc<AtomicBool>,
     pub ctrl_writer: Arc<Mutex<CtrlWriter>>,
     pub audio_enabled: Arc<AtomicBool>,
+    pub screen_off: Arc<AtomicBool>,
+    pub topbar: Arc<TopBarControls>,
     pub state: Arc<Mutex<SessionState>>,
 }
 
@@ -160,6 +162,54 @@ impl SessionManager {
 
     pub fn clear_tokens(&self) {
         self.tokens.lock().unwrap().clear_all();
+    }
+
+    pub fn topbar_action(&self, action: &str) {
+        match action {
+            "disconnect" => {
+                self.disconnect();
+                return;
+            }
+            _ => {}
+        }
+        if let Some(a) = self.active.lock().unwrap().as_ref() {
+            match action {
+                "pin" => {
+                    let prev = a.topbar.pinned.load(Ordering::Relaxed);
+                    a.topbar.pinned.store(!prev, Ordering::Relaxed);
+                }
+                "keys" => {
+                    let prev = a.topbar.keys_captured.load(Ordering::Relaxed);
+                    let next = !prev;
+                    a.topbar.keys_captured.store(next, Ordering::Relaxed);
+                    set_hook_capture(next);
+                }
+                "audio" => {
+                    let prev = a.audio_enabled.load(Ordering::Relaxed);
+                    a.audio_enabled.store(!prev, Ordering::Relaxed);
+                    a.state.lock().unwrap().audio_active = !prev;
+                }
+                "screen" => {
+                    let prev = a.screen_off.load(Ordering::Relaxed);
+                    let next = !prev;
+                    a.screen_off.store(next, Ordering::Relaxed);
+                    if let Ok(mut w) = a.ctrl_writer.lock() {
+                        let _ = w.send(MSG_SCREEN_POWER, &[if next { 0 } else { 1 }]);
+                    }
+                    a.state.lock().unwrap().screen_off = next;
+                }
+                "shot" => {
+                    a.topbar.screenshot_req.store(true, Ordering::Relaxed);
+                }
+                "minimize" => {
+                    a.topbar.minimize_req.store(true, Ordering::Relaxed);
+                }
+                "fullscreen" => {
+                    a.topbar.fullscreen_toggle_req.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn connect(&self, app: AppHandle, cfg: ConnectConfig) -> ConnectResult {
@@ -327,6 +377,8 @@ impl SessionManager {
         let audio_enabled = Arc::new(AtomicBool::new(aud_sock.is_some()));
         let screen_off_flag = Arc::new(AtomicBool::new(cfg.screen_off));
         let decoded_fps_x10 = Arc::new(AtomicU32::new(0));
+        let rtt_x10 = Arc::new(AtomicU32::new(0));
+        let topbar = Arc::new(TopBarControls::new(cfg.fullscreen));
         let state = Arc::new(Mutex::new(SessionState {
             connected: true,
             host: cfg.host.clone(),
@@ -346,6 +398,7 @@ impl SessionManager {
         let _vid_handle = spawn_video_session(
             vid,
             VideoSessionParams {
+                app: app.clone(),
                 width: welcome.width,
                 height: welcome.height,
                 codec: welcome.codec,
@@ -354,8 +407,10 @@ impl SessionManager {
                 ctrl_writer: ctrl_writer.clone(),
                 stop: stop.clone(),
                 decoded_fps_x10: decoded_fps_x10.clone(),
+                rtt_x10: rtt_x10.clone(),
                 audio_enabled: audio_enabled.clone(),
                 screen_off: screen_off_flag.clone(),
+                topbar: topbar.clone(),
             },
         );
 
@@ -396,6 +451,7 @@ impl SessionManager {
         let writer_ping = ctrl_writer.clone();
         let state_ping = state.clone();
         let fps_ping = decoded_fps_x10.clone();
+        let rtt_ping = rtt_x10.clone();
         let audio_ping = audio_enabled.clone();
         let screen_ping = screen_off_flag.clone();
         let app_ping = app.clone();
@@ -416,8 +472,10 @@ impl SessionManager {
                         Ok((MSG_PONG, data)) if data.len() == 8 => {
                             let echoed = i64::from_be_bytes(data.try_into().unwrap());
                             let rtt = (origin.elapsed().as_micros() as i64 - echoed) as f32 / 1000.0;
+                            let rtt_clamped = rtt.max(0.0);
+                            rtt_ping.store((rtt_clamped * 10.0) as u32, Ordering::Relaxed);
                             let mut st = state_ping.lock().unwrap();
-                            st.rtt_ms = rtt.max(0.0);
+                            st.rtt_ms = rtt_clamped;
                             st.decoded_fps = fps_ping.load(Ordering::Relaxed) as f32 / 10.0;
                             st.audio_active = audio_ping.load(Ordering::Relaxed);
                             st.screen_off = screen_ping.load(Ordering::Relaxed);
@@ -456,6 +514,8 @@ impl SessionManager {
             stop,
             ctrl_writer,
             audio_enabled,
+            screen_off: screen_off_flag,
+            topbar,
             state,
         });
 

@@ -2,14 +2,51 @@ use crate::crypto::{StreamCipher, NONCE_VID0};
 use crate::protocol::{
     encode_key_event, encode_mouse_button, encode_mouse_move, encode_mouse_scroll, MSG_BYE,
     MSG_FILE_BEGIN, MSG_FILE_CHUNK, MSG_FILE_END, MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE,
-    MSG_MOUSE_SCROLL, MSG_SCREEN_POWER,
+    MSG_MOUSE_SCROLL,
 };
 use crate::session::CtrlWriter;
+use serde::Serialize;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopBarPayload {
+    pub visible: bool,
+    pub pinned: bool,
+    pub keys_captured: bool,
+    pub audio_active: bool,
+    pub screen_off: bool,
+    pub fullscreen: bool,
+    pub rtt_ms: f32,
+    pub decoded_fps: f32,
+}
+
+pub struct TopBarControls {
+    pub pinned: AtomicBool,
+    pub keys_captured: AtomicBool,
+    pub screenshot_req: AtomicBool,
+    pub minimize_req: AtomicBool,
+    pub fullscreen_toggle_req: AtomicBool,
+    pub fullscreen_now: AtomicBool,
+}
+
+impl TopBarControls {
+    pub fn new(initial_fullscreen: bool) -> Self {
+        Self {
+            pinned: AtomicBool::new(false),
+            keys_captured: AtomicBool::new(false),
+            screenshot_req: AtomicBool::new(false),
+            minimize_req: AtomicBool::new(false),
+            fullscreen_toggle_req: AtomicBool::new(false),
+            fullscreen_now: AtomicBool::new(initial_fullscreen),
+        }
+    }
+}
 
 pub struct VideoSessionParams {
+    pub app: AppHandle,
     pub width: u32,
     pub height: u32,
     pub codec: String,
@@ -18,11 +55,13 @@ pub struct VideoSessionParams {
     pub ctrl_writer: Arc<Mutex<CtrlWriter>>,
     pub stop: Arc<AtomicBool>,
     pub decoded_fps_x10: Arc<AtomicU32>,
+    pub rtt_x10: Arc<AtomicU32>,
     pub audio_enabled: Arc<AtomicBool>,
     pub screen_off: Arc<AtomicBool>,
+    pub topbar: Arc<TopBarControls>,
 }
 
-/// Spawns the native D3D11VA video decoder + Win32/D3D11 display & Remote Desktop top bar.
+/// Spawns the native D3D11VA video decoder + Win32/D3D11 display & Fluent Pill topbar driver.
 pub fn spawn_video_session(
     vid_stream: TcpStream,
     params: VideoSessionParams,
@@ -56,10 +95,17 @@ pub fn spawn_video_session(
                 MSG_MOUSE_BUTTON,
                 MSG_MOUSE_MOVE,
                 MSG_MOUSE_SCROLL,
-                MSG_SCREEN_POWER,
             );
+            let _ = (&params.app, &params.rtt_x10, &params.topbar);
         }
     })
+}
+
+pub fn set_hook_capture(enabled: bool) {
+    #[cfg(windows)]
+    win_impl::set_hook_capture(enabled);
+    #[cfg(not(windows))]
+    let _ = enabled;
 }
 
 #[cfg(windows)]
@@ -71,50 +117,38 @@ mod win_impl {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tauri::{PhysicalPosition, Position};
     use windows::core::{w, Interface};
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    };
-    use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
         IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_STRETCH,
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
-    use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-        FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_SINGLELINE,
-        DT_VCENTER, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
-    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetLayeredWindowAttributes,
-        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA,
-        HHOOK, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
-        PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY,
-        WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW,
+        CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA, HHOOK, HTCLIENT, HWND_TOP,
+        IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
+        SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_DROPFILES,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
-    const BAR_W: i32 = 584;
-    const BAR_H: i32 = 38;
-    const BAR_Y: i32 = 8;
-    const BAR_SLOTS: i32 = 8;
+    const BAR_W: i32 = 700;
 
     #[repr(C)]
     struct DexDecoder {
@@ -139,20 +173,11 @@ mod win_impl {
     }
 
     struct WindowState {
-        main_hwnd: HWND,
-        bar_hwnd: HWND,
         width: u32,
         height: u32,
         buttons: u32,
         fullscreen: bool,
-        bar_pinned: bool,
-        bar_visible: bool,
-        bar_hover_slot: i32,
-        bar_last_hover: Instant,
-        capture_keys: Arc<AtomicBool>,
-        audio_enabled: Arc<AtomicBool>,
-        screen_off: Arc<AtomicBool>,
-        screenshot_req: Arc<AtomicBool>,
+        topbar: Arc<TopBarControls>,
         ctrl: Arc<Mutex<CtrlWriter>>,
         stop: Arc<AtomicBool>,
     }
@@ -160,6 +185,10 @@ mod win_impl {
     static HOOK_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
     static HOOK_CTRL: Mutex<Option<Arc<Mutex<CtrlWriter>>>> = Mutex::new(None);
+
+    pub fn set_hook_capture(enabled: bool) {
+        HOOK_CAPTURE.store(enabled, Ordering::Relaxed);
+    }
 
     pub fn run_video_window(mut vid_stream: TcpStream, params: VideoSessionParams) {
         let (tx, rx) = mpsc::sync_channel::<BgraFrame>(2);
@@ -170,7 +199,6 @@ mod win_impl {
         let media_key = params.media_key;
         let fps_counter = params.decoded_fps_x10.clone();
 
-        // Encrypted VID0 -> D3D11VA hardware decoder (with sw fallback) -> BGRA render channel
         let dec_thread = std::thread::spawn(move || unsafe {
             let is_h264 = if codec_name.eq_ignore_ascii_case("h264") { 1 } else { 0 };
             let dec = dex_dec_create(is_h264, target_w as i32, target_h as i32);
@@ -232,17 +260,6 @@ mod win_impl {
             };
             let _ = RegisterClassW(&wc);
 
-            let bar_class = w!("DexForEvery1TopBar");
-            let bar_wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(bar_wnd_proc),
-                hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: bar_class,
-                ..Default::default()
-            };
-            let _ = RegisterClassW(&bar_wc);
-
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
             let (style, wx, wy, ww, wh) = if params.fullscreen {
@@ -273,73 +290,27 @@ mod win_impl {
                 }
             };
 
-            // Accept drag-and-drop files onto the DeX window -> /sdcard/Download/DexForEvery1/
             DragAcceptFiles(hwnd, true);
 
-            let bar_x = (screen_w - BAR_W) / 2;
-            let bar_hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-                bar_class,
-                w!("DexForEvery1 Bar"),
-                WS_POPUP,
-                bar_x,
-                BAR_Y,
-                BAR_W,
-                BAR_H,
-                hwnd,
-                None,
-                hinst,
-                None,
-            )
-            .unwrap_or_default();
-
-            if !bar_hwnd.0.is_null() {
-                let _ = SetLayeredWindowAttributes(bar_hwnd, COLORREF(0), 224, LWA_ALPHA);
-                let dark: i32 = 1;
-                let _ = DwmSetWindowAttribute(
-                    bar_hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &dark as *const i32 as *const c_void,
-                    std::mem::size_of::<i32>() as u32,
-                );
-                let round = DWMWCP_ROUND;
-                let _ = DwmSetWindowAttribute(
-                    bar_hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &round as *const _ as *const c_void,
-                    std::mem::size_of_val(&round) as u32,
-                );
-            }
-
-            let capture_keys = Arc::new(AtomicBool::new(false));
-            let screenshot_req = Arc::new(AtomicBool::new(false));
-
             let state = Box::new(WindowState {
-                main_hwnd: hwnd,
-                bar_hwnd,
                 width: params.width,
                 height: params.height,
                 buttons: 0,
                 fullscreen: params.fullscreen,
-                bar_pinned: false,
-                bar_visible: true,
-                bar_hover_slot: -1,
-                bar_last_hover: Instant::now(),
-                capture_keys: capture_keys.clone(),
-                audio_enabled: params.audio_enabled.clone(),
-                screen_off: params.screen_off.clone(),
-                screenshot_req: screenshot_req.clone(),
+                topbar: params.topbar.clone(),
                 ctrl: params.ctrl_writer.clone(),
                 stop: params.stop.clone(),
             });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-            if !bar_hwnd.0.is_null() {
-                SetWindowLongPtrW(bar_hwnd, GWLP_USERDATA, state_ptr as isize);
-                let _ = ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
-                let _ = InvalidateRect(bar_hwnd, None, true);
-            }
             let _ = ShowWindow(hwnd, SW_SHOW);
+
+            // Position & show the transparent Fluent Pill Tauri overlay centered at the top.
+            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                let x = ((screen_w - BAR_W) / 2).max(0);
+                let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(x, 0)));
+                let _ = bar_win.show();
+            }
 
             HOOK_MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
@@ -347,6 +318,9 @@ mod win_impl {
             let kb_hook: Option<HHOOK> = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
 
             let mut last_frame: Option<BgraFrame> = None;
+            let mut bar_visible = true;
+            let mut bar_last_hover = Instant::now();
+            let mut last_emit = Instant::now();
 
             if let Some((_dev, ctx, swap)) = create_d3d11(hwnd, params.width, params.height) {
                 let mut msg = MSG::default();
@@ -356,7 +330,58 @@ mod win_impl {
                         DispatchMessageW(&msg);
                     }
 
-                    update_top_bar(&mut *state_ptr, screen_w);
+                    // Handle window commands requested by the Fluent Pill Tauri buttons.
+                    if params.topbar.minimize_req.swap(false, Ordering::Relaxed) {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    if params.topbar.fullscreen_toggle_req.swap(false, Ordering::Relaxed) {
+                        toggle_fullscreen(hwnd, &mut *state_ptr);
+                    }
+
+                    // Generous hover zone: middle 50% of screen, top 14px to reveal, 78px to stay open.
+                    let pinned = params.topbar.pinned.load(Ordering::Relaxed);
+                    let mut pt = POINT::default();
+                    let in_zone = if GetCursorPos(&mut pt).is_ok() {
+                        let z_left = screen_w / 4;
+                        let z_right = (screen_w * 3) / 4;
+                        let z_bottom = if bar_visible { 78 } else { 14 };
+                        pt.x >= z_left && pt.x <= z_right && pt.y <= z_bottom
+                    } else {
+                        false
+                    };
+
+                    let mut changed = false;
+                    if in_zone || pinned {
+                        bar_last_hover = Instant::now();
+                        if !bar_visible {
+                            bar_visible = true;
+                            changed = true;
+                            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                                let _ = bar_win.show();
+                            }
+                        }
+                    } else if bar_visible && bar_last_hover.elapsed() > Duration::from_millis(1800) {
+                        bar_visible = false;
+                        changed = true;
+                        if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                            let _ = bar_win.hide();
+                        }
+                    }
+
+                    if changed || last_emit.elapsed() > Duration::from_millis(250) {
+                        last_emit = Instant::now();
+                        let payload = TopBarPayload {
+                            visible: bar_visible,
+                            pinned,
+                            keys_captured: HOOK_CAPTURE.load(Ordering::Relaxed),
+                            audio_active: params.audio_enabled.load(Ordering::Relaxed),
+                            screen_off: params.screen_off.load(Ordering::Relaxed),
+                            fullscreen: (*state_ptr).fullscreen,
+                            rtt_ms: params.rtt_x10.load(Ordering::Relaxed) as f32 / 10.0,
+                            decoded_fps: params.decoded_fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
+                        };
+                        let _ = params.app.emit("dex4e1://topbar", payload);
+                    }
 
                     if let Ok(frame) = rx.try_recv() {
                         if let Ok(backbuf) = swap.GetBuffer::<ID3D11Texture2D>(0) {
@@ -370,12 +395,12 @@ mod win_impl {
                             );
                             let _ = swap.Present(0, Default::default());
                         }
-                        if screenshot_req.swap(false, Ordering::Relaxed) {
+                        if params.topbar.screenshot_req.swap(false, Ordering::Relaxed) {
                             save_screenshot_png(&frame);
                         }
                         last_frame = Some(frame);
                     } else {
-                        if screenshot_req.swap(false, Ordering::Relaxed) {
+                        if params.topbar.screenshot_req.swap(false, Ordering::Relaxed) {
                             if let Some(ref f) = last_frame {
                                 save_screenshot_png(f);
                             }
@@ -385,6 +410,10 @@ mod win_impl {
                 }
             }
 
+            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                let _ = bar_win.hide();
+            }
+
             if let Some(h) = kb_hook {
                 let _ = UnhookWindowsHookEx(h);
             }
@@ -392,10 +421,6 @@ mod win_impl {
             HOOK_MAIN_HWND.store(0, Ordering::Relaxed);
             *HOOK_CTRL.lock().unwrap() = None;
 
-            if !bar_hwnd.0.is_null() {
-                SetWindowLongPtrW(bar_hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(bar_hwnd);
-            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             drop(Box::from_raw(state_ptr));
@@ -449,47 +474,6 @@ mod win_impl {
                 }
             }
         });
-    }
-
-    unsafe fn update_top_bar(st: &mut WindowState, screen_w: i32) {
-        if st.bar_hwnd.0.is_null() {
-            return;
-        }
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
-            return;
-        }
-        let bar_left = (screen_w - BAR_W) / 2;
-        let bar_right = bar_left + BAR_W;
-        let in_trigger = pt.x >= bar_left
-            && pt.x <= bar_right
-            && pt.y <= if st.bar_visible { BAR_Y + BAR_H + 8 } else { 8 };
-
-        if in_trigger {
-            st.bar_last_hover = Instant::now();
-            if !st.bar_visible {
-                st.bar_visible = true;
-                let _ = SetWindowPos(
-                    st.bar_hwnd,
-                    HWND_TOPMOST,
-                    bar_left,
-                    BAR_Y,
-                    BAR_W,
-                    BAR_H,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                let _ = InvalidateRect(st.bar_hwnd, None, true);
-            }
-        } else {
-            if st.bar_hover_slot != -1 {
-                st.bar_hover_slot = -1;
-                let _ = InvalidateRect(st.bar_hwnd, None, true);
-            }
-            if !st.bar_pinned && st.bar_visible && st.bar_last_hover.elapsed() > Duration::from_millis(2200) {
-                st.bar_visible = false;
-                let _ = ShowWindow(st.bar_hwnd, SW_HIDE);
-            }
-        }
     }
 
     fn save_screenshot_png(frame: &BgraFrame) {
@@ -576,9 +560,12 @@ mod win_impl {
             0x08 => 67,
             0x09 => 61,
             0x0D => 66,
-            0x10 => 59,
-            0x11 => 113,
-            0x12 => 57,
+            0x10 | 0xA0 => 59,  // LShift
+            0xA1 => 60,         // RShift
+            0x11 | 0xA2 => 113, // LCtrl
+            0xA3 => 114,        // RCtrl
+            0x12 | 0xA4 => 57,  // LAlt
+            0xA5 => 58,         // RAlt
             0x1B => 111,
             0x20 => 62,
             0x21 => 92,
@@ -621,11 +608,17 @@ mod win_impl {
         if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
             meta |= 4096 | 8192;
         }
+        if (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+            || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+        {
+            meta |= 65536 | 131072;
+        }
         meta
     }
 
     unsafe fn toggle_fullscreen(hwnd: HWND, st: &mut WindowState) {
         st.fullscreen = !st.fullscreen;
+        st.topbar.fullscreen_now.store(st.fullscreen, Ordering::Relaxed);
         if st.fullscreen {
             SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
             let _ = SetWindowPos(
@@ -660,18 +653,21 @@ mod win_impl {
                 let vk = kb.vkCode;
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
                 let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
+                // Ctrl+Alt+Pause/Break releases keybind capture immediately.
                 if down && vk == 0x13 && (current_metastate() & (2 | 4096)) == (2 | 4096) {
                     HOOK_CAPTURE.store(false, Ordering::Relaxed);
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
                 let is_win = vk == 0x5B || vk == 0x5C;
+                let win_down = (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                    || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
                 let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                 let is_alt_combo = alt_down && (vk == 0x09 || vk == 0x73);
-                if (is_win || is_alt_combo) && (down || up) {
+                if (is_win || win_down || is_alt_combo) && (down || up) {
                     let kc = vk_to_android_keycode(vk);
                     if kc != 0 {
                         let meta = current_metastate()
-                            | if is_win && down { 65536 | 131072 } else { 0 }
+                            | if (is_win || win_down) && down { 65536 | 131072 } else { 0 }
                             | if is_alt_combo { 2 | 16 } else { 0 };
                         let payload = encode_key_event(if down { 1 } else { 0 }, kc, meta, 0);
                         if let Ok(guard) = HOOK_CTRL.lock() {
@@ -687,156 +683,6 @@ mod win_impl {
             }
         }
         CallNextHookEx(None, code, wparam, lparam)
-    }
-
-    unsafe extern "system" fn bar_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
-        if !ptr.is_null() {
-            let st = &mut *ptr;
-            match msg {
-                WM_MOUSEMOVE => {
-                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let slot = (x / (BAR_W / BAR_SLOTS)).clamp(0, BAR_SLOTS - 1);
-                    if st.bar_hover_slot != slot {
-                        st.bar_hover_slot = slot;
-                        let _ = InvalidateRect(hwnd, None, true);
-                    }
-                    return LRESULT(0);
-                }
-                WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    let bg = CreateSolidBrush(COLORREF(0x00221A16));
-                    let full = RECT { left: 0, top: 0, right: BAR_W, bottom: BAR_H };
-                    FillRect(hdc, &full, bg);
-                    let _ = DeleteObject(bg);
-
-                    let font = CreateFontW(
-                        -13,
-                        0,
-                        0,
-                        0,
-                        600,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET.0 as u32,
-                        OUT_DEFAULT_PRECIS.0 as u32,
-                        CLIP_DEFAULT_PRECIS.0 as u32,
-                        CLEARTYPE_QUALITY.0 as u32,
-                        FF_SWISS.0 as u32,
-                        w!("Segoe UI"),
-                    );
-                    let old_font = SelectObject(hdc, font);
-
-                    let slot_w = BAR_W / BAR_SLOTS;
-                    let keys_on = HOOK_CAPTURE.load(Ordering::Relaxed);
-                    let aud_on = st.audio_enabled.load(Ordering::Relaxed);
-                    let scr_off = st.screen_off.load(Ordering::Relaxed);
-                    let labels = [
-                        if st.bar_pinned { "Pinned" } else { "Pin" },
-                        if keys_on { "Keys On" } else { "Keys" },
-                        if aud_on { "Audio" } else { "Muted" },
-                        if scr_off { "Scr Off" } else { "Scr On" },
-                        "Shot",
-                        "─",
-                        if st.fullscreen { "❐" } else { "□" },
-                        "✕",
-                    ];
-
-                    SetBkMode(hdc, TRANSPARENT);
-                    for (i, label) in labels.iter().enumerate() {
-                        let left = i as i32 * slot_w + 4;
-                        let right = (i as i32 + 1) * slot_w - 4;
-                        let top = 5;
-                        let bottom = BAR_H - 5;
-                        let active = (i == 0 && st.bar_pinned) || (i == 1 && keys_on);
-                        let hovered = st.bar_hover_slot == i as i32;
-
-                        let pill_color = if i == 7 {
-                            if hovered { Some(COLORREF(0x004444EF)) } else { Some(COLORREF(0x00322E8C)) }
-                        } else if active {
-                            Some(COLORREF(0x00E67525))
-                        } else if hovered {
-                            Some(COLORREF(0x003D342C))
-                        } else {
-                            None
-                        };
-
-                        if let Some(c) = pill_color {
-                            let brush = CreateSolidBrush(c);
-                            let pen = CreatePen(PS_SOLID, 1, c);
-                            let old_b = SelectObject(hdc, brush);
-                            let old_p = SelectObject(hdc, pen);
-                            let _ = RoundRect(hdc, left, top, right, bottom, 10, 10);
-                            SelectObject(hdc, old_b);
-                            SelectObject(hdc, old_p);
-                            let _ = DeleteObject(brush);
-                            let _ = DeleteObject(pen);
-                        }
-
-                        let text_color = if active || hovered || i == 7 {
-                            COLORREF(0x00FFFFFF)
-                        } else {
-                            COLORREF(0x00D8DEE9)
-                        };
-                        SetTextColor(hdc, text_color);
-                        let mut rc = RECT { left, top, right, bottom };
-                        let mut wide: Vec<u16> = label.encode_utf16().collect();
-                        DrawTextW(hdc, &mut wide, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    }
-                    SelectObject(hdc, old_font);
-                    let _ = DeleteObject(font);
-                    let _ = EndPaint(hwnd, &ps);
-                    return LRESULT(0);
-                }
-                WM_LBUTTONDOWN => {
-                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let slot = (x / (BAR_W / BAR_SLOTS)).clamp(0, BAR_SLOTS - 1);
-                    match slot {
-                        0 => st.bar_pinned = !st.bar_pinned,
-                        1 => {
-                            let next = !HOOK_CAPTURE.load(Ordering::Relaxed);
-                            HOOK_CAPTURE.store(next, Ordering::Relaxed);
-                            st.capture_keys.store(next, Ordering::Relaxed);
-                        }
-                        2 => {
-                            let next = !st.audio_enabled.load(Ordering::Relaxed);
-                            st.audio_enabled.store(next, Ordering::Relaxed);
-                        }
-                        3 => {
-                            let next = !st.screen_off.load(Ordering::Relaxed);
-                            st.screen_off.store(next, Ordering::Relaxed);
-                            if let Ok(mut w) = st.ctrl.lock() {
-                                let _ = w.send(MSG_SCREEN_POWER, &[if next { 0 } else { 1 }]);
-                            }
-                        }
-                        4 => st.screenshot_req.store(true, Ordering::Relaxed),
-                        5 => {
-                            let _ = ShowWindow(st.main_hwnd, SW_MINIMIZE);
-                        }
-                        6 => toggle_fullscreen(st.main_hwnd, st),
-                        7 => {
-                            st.stop.store(true, Ordering::Relaxed);
-                            if let Ok(mut w) = st.ctrl.lock() {
-                                let _ = w.send(MSG_BYE, &[]);
-                                w.shutdown();
-                            }
-                        }
-                        _ => {}
-                    }
-                    let _ = InvalidateRect(hwnd, None, true);
-                    return LRESULT(0);
-                }
-                _ => {}
-            }
-        }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -916,17 +762,17 @@ mod win_impl {
                         let _ = w.send(MSG_MOUSE_SCROLL, &payload);
                     }
                 }
-                WM_KEYDOWN | WM_KEYUP => {
+                WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
                     let vk = wparam.0 as u32;
-                    if msg == WM_KEYDOWN && vk == 0x7A {
+                    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                    if down && vk == 0x7A {
                         toggle_fullscreen(hwnd, st);
                         return LRESULT(0);
                     }
                     let kc = vk_to_android_keycode(vk);
                     if kc != 0 {
-                        let action = if msg == WM_KEYDOWN { 1 } else { 0 };
                         let meta = current_metastate();
-                        let payload = encode_key_event(action, kc, meta, 0);
+                        let payload = encode_key_event(if down { 1 } else { 0 }, kc, meta, 0);
                         if let Ok(mut w) = st.ctrl.lock() {
                             let _ = w.send(MSG_KEY_EVENT, &payload);
                         }

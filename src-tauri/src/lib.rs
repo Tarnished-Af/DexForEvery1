@@ -57,6 +57,11 @@ fn clear_saved_tokens(mgr: State<'_, SessionManager>) {
     mgr.clear_tokens();
 }
 
+#[tauri::command]
+fn topbar_action(mgr: State<'_, SessionManager>, action: String) {
+    mgr.topbar_action(&action);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let devices: DeviceMap = Arc::new(Mutex::new(HashMap::new()));
@@ -78,6 +83,7 @@ pub fn run() {
             set_audio_enabled,
             request_keyframe,
             clear_saved_tokens,
+            topbar_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DexForEvery1");
