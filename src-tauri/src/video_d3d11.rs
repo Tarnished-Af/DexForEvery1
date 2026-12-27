@@ -132,6 +132,7 @@ mod win_impl {
         IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_STRETCH,
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
         AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
@@ -144,9 +145,9 @@ mod win_impl {
         CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, LoadCursorW,
-        PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE,
+        PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+        TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE,
         GWLP_USERDATA, HHOOK, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE,
         SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW,
         WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
@@ -183,6 +184,8 @@ mod win_impl {
         width: u32,
         height: u32,
         buttons: u32,
+        virt_x: i32,
+        virt_y: i32,
         fullscreen: bool,
         last_mouse_send: Instant,
         topbar: Arc<TopBarControls>,
@@ -205,11 +208,25 @@ mod win_impl {
         let fg_tid = GetWindowThreadProcessId(fg, None);
         let cur_tid = GetCurrentThreadId();
         if fg_tid != 0 && fg_tid != cur_tid {
-            let _ = AttachThreadInput(fg_tid, cur_tid, true.into());
+            let _ = AttachThreadInput(fg_tid, cur_tid, true);
             let _ = SetForegroundWindow(hwnd);
-            let _ = AttachThreadInput(fg_tid, cur_tid, false.into());
+            let _ = AttachThreadInput(fg_tid, cur_tid, false);
         } else {
             let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    unsafe fn recenter_cursor(hwnd: HWND) -> (i32, i32) {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            let cx = (rc.right - rc.left) / 2;
+            let cy = (rc.bottom - rc.top) / 2;
+            let mut pt = POINT { x: cx, y: cy };
+            let _ = ClientToScreen(hwnd, &mut pt);
+            let _ = SetCursorPos(pt.x, pt.y);
+            (cx, cy)
+        } else {
+            (0, 0)
         }
     }
 
@@ -383,6 +400,8 @@ mod win_impl {
                 width: params.width,
                 height: params.height,
                 buttons: 0,
+                virt_x: (params.width / 2) as i32,
+                virt_y: (params.height / 2) as i32,
                 fullscreen: params.fullscreen,
                 last_mouse_send: Instant::now() - Duration::from_millis(20),
                 topbar: params.topbar.clone(),
@@ -464,7 +483,7 @@ mod win_impl {
                         DispatchMessageW(&msg);
                     }
 
-                    // Input Lock: clip mouse inside DeX window while Keys=ON & window is focused.
+                    // Input Lock: clip & center-lock mouse inside DeX window while Keys=ON & focused.
                     let want_clip = HOOK_CAPTURE.load(Ordering::Relaxed)
                         && GetForegroundWindow() == hwnd
                         && !bar_visible;
@@ -472,15 +491,30 @@ mod win_impl {
                         let mut rc = RECT::default();
                         if GetWindowRect(hwnd, &mut rc).is_ok() {
                             let _ = ClipCursor(Some(&rc));
+                            let _ = recenter_cursor(hwnd);
                             cursor_clipped = true;
                         }
                     } else if !want_clip && cursor_clipped {
                         let _ = ClipCursor(None);
                         cursor_clipped = false;
+                        // Pop the top bar back in when releasing Input Lock so controls are immediately accessible.
+                        if !HOOK_CAPTURE.load(Ordering::Relaxed) {
+                            bar_last_hover = Instant::now();
+                            bar_visible = true;
+                            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                                let _ = bar_win.show();
+                            }
+                        }
                     }
 
                     // Handle window commands requested by the Fluent Pill Tauri buttons.
                     if params.topbar.focus_main_req.swap(false, Ordering::Relaxed) {
+                        if HOOK_CAPTURE.load(Ordering::Relaxed) && bar_visible && !params.topbar.pinned.load(Ordering::Relaxed) {
+                            bar_visible = false;
+                            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                                let _ = bar_win.hide();
+                            }
+                        }
                         force_focus(hwnd);
                     }
                     if params.topbar.minimize_req.swap(false, Ordering::Relaxed) {
@@ -491,9 +525,12 @@ mod win_impl {
                     }
 
                     // Generous hover zone tracks wherever the user dragged the Fluent Pill.
+                    // Disabled while mouse is center-locked (Keys On) so moving up never opens the bar.
                     let pinned = params.topbar.pinned.load(Ordering::Relaxed);
                     let mut pt = POINT::default();
-                    let in_zone = if GetCursorPos(&mut pt).is_ok() {
+                    let in_zone = if cursor_clipped {
+                        false
+                    } else if GetCursorPos(&mut pt).is_ok() {
                         let (z_left, z_right, z_top, z_bottom) =
                             if let Some(bar_win) = params.app.get_webview_window("topbar") {
                                 if let Ok(pos) = bar_win.outer_position() {
@@ -922,12 +959,41 @@ mod win_impl {
                     }
                 }
                 WM_MOUSEMOVE => {
+                    if HOOK_CAPTURE.load(Ordering::Relaxed) && GetForegroundWindow() == hwnd {
+                        let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        let mut rc = RECT::default();
+                        let (cx, cy) = if GetClientRect(hwnd, &mut rc).is_ok() {
+                            ((rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2)
+                        } else {
+                            (mx, my)
+                        };
+                        let dx = mx - cx;
+                        let dy = my - cy;
+                        if dx == 0 && dy == 0 {
+                            return LRESULT(0);
+                        }
+                        st.virt_x = st.virt_x.wrapping_add(dx);
+                        st.virt_y = st.virt_y.wrapping_add(dy);
+                        let _ = recenter_cursor(hwnd);
+                        if st.last_mouse_send.elapsed() < Duration::from_millis(8) {
+                            return LRESULT(0);
+                        }
+                        st.last_mouse_send = Instant::now();
+                        let payload = encode_mouse_move(st.virt_x, st.virt_y, st.buttons);
+                        if let Ok(mut w) = st.ctrl.lock() {
+                            let _ = w.send(MSG_MOUSE_MOVE, &payload);
+                        }
+                        return LRESULT(0);
+                    }
                     // Coalesce high-polling-rate mice (500-1000 Hz) to 125 Hz (8 ms) so CTRL never backs up.
                     if st.last_mouse_send.elapsed() < Duration::from_millis(8) {
                         return LRESULT(0);
                     }
                     st.last_mouse_send = Instant::now();
                     let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
+                    st.virt_x = x;
+                    st.virt_y = y;
                     let payload = encode_mouse_move(x, y, st.buttons);
                     if let Ok(mut w) = st.ctrl.lock() {
                         let _ = w.send(MSG_MOUSE_MOVE, &payload);
@@ -947,7 +1013,14 @@ mod win_impl {
                     } else {
                         st.buttons &= !(1 << (btn - 1));
                     }
-                    let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
+                    let (x, y) = if HOOK_CAPTURE.load(Ordering::Relaxed) && GetForegroundWindow() == hwnd {
+                        (st.virt_x, st.virt_y)
+                    } else {
+                        let p = map_coords(hwnd, lparam, st.width, st.height);
+                        st.virt_x = p.0;
+                        st.virt_y = p.1;
+                        p
+                    };
                     let payload = encode_mouse_button(down, btn, x, y);
                     if let Ok(mut w) = st.ctrl.lock() {
                         let _ = w.send(MSG_MOUSE_BUTTON, &payload);
@@ -955,7 +1028,11 @@ mod win_impl {
                 }
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-                    let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
+                    let (x, y) = if HOOK_CAPTURE.load(Ordering::Relaxed) && GetForegroundWindow() == hwnd {
+                        (st.virt_x, st.virt_y)
+                    } else {
+                        map_coords(hwnd, lparam, st.width, st.height)
+                    };
                     let payload = encode_mouse_scroll(x, y, 0, delta);
                     if let Ok(mut w) = st.ctrl.lock() {
                         let _ = w.send(MSG_MOUSE_SCROLL, &payload);
