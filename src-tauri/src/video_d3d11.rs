@@ -188,10 +188,71 @@ mod win_impl {
 
     static HOOK_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
-    static HOOK_CTRL: Mutex<Option<Arc<Mutex<CtrlWriter>>>> = Mutex::new(None);
+    static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
+    static HOOK_KEY_TX: Mutex<Option<mpsc::SyncSender<[u8; 10]>>> = Mutex::new(None);
 
     pub fn set_hook_capture(enabled: bool) {
         HOOK_CAPTURE.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            release_held_hook_modifiers();
+        }
+    }
+
+    fn vk_mod_bit(vk: u32) -> u32 {
+        match vk {
+            0x11 | 0xA2 => 0x01,
+            0xA3 => 0x02,
+            0x10 | 0xA0 => 0x04,
+            0xA1 => 0x08,
+            0x12 | 0xA4 => 0x10,
+            0xA5 => 0x20,
+            0x5B => 0x40,
+            0x5C => 0x80,
+            _ => 0,
+        }
+    }
+
+    fn hook_mods_to_metastate(bits: u32) -> u32 {
+        let mut meta = 0u32;
+        if (bits & 0x03) != 0 {
+            meta |= 4096 | 8192;
+        }
+        if (bits & 0x0C) != 0 {
+            meta |= 1 | 64;
+        }
+        if (bits & 0x30) != 0 {
+            meta |= 2 | 16;
+        }
+        if (bits & 0xC0) != 0 {
+            meta |= 65536 | 131072;
+        }
+        meta
+    }
+
+    fn release_held_hook_modifiers() {
+        let bits = HOOK_MOD_BITS.swap(0, Ordering::Relaxed);
+        if bits == 0 {
+            return;
+        }
+        const MOD_KEYS: [(u32, u32); 8] = [
+            (0x01, 113),
+            (0x02, 114),
+            (0x04, 59),
+            (0x08, 60),
+            (0x10, 57),
+            (0x20, 58),
+            (0x40, 117),
+            (0x80, 118),
+        ];
+        if let Ok(guard) = HOOK_KEY_TX.try_lock() {
+            if let Some(ref tx) = *guard {
+                for &(bit, kc) in &MOD_KEYS {
+                    if (bits & bit) != 0 {
+                        let _ = tx.try_send(encode_key_event(0, kc, 0, 0));
+                    }
+                }
+            }
+        }
     }
 
     pub fn run_video_window(mut vid_stream: TcpStream, params: VideoSessionParams) {
@@ -317,10 +378,26 @@ mod win_impl {
                 let _ = bar_win.show();
             }
 
+            let (key_tx, key_rx) = mpsc::sync_channel::<[u8; 10]>(256);
+            let key_ctrl = params.ctrl_writer.clone();
+            let key_stop = params.stop.clone();
+            let key_thread = std::thread::spawn(move || {
+                while let Ok(payload) = key_rx.recv() {
+                    if key_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(mut w) = key_ctrl.lock() {
+                        let _ = w.send(MSG_KEY_EVENT, &payload);
+                    }
+                }
+            });
+
             HOOK_MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
-            *HOOK_CTRL.lock().unwrap() = Some(params.ctrl_writer.clone());
-            let kb_hook: Option<HHOOK> = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
+            HOOK_MOD_BITS.store(0, Ordering::Relaxed);
+            *HOOK_KEY_TX.lock().unwrap() = Some(key_tx);
+            let kb_hook: Option<HHOOK> =
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0).ok();
 
             let mut last_frame: Option<BgraFrame> = None;
             let mut bar_visible = true;
@@ -457,7 +534,9 @@ mod win_impl {
             }
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
             HOOK_MAIN_HWND.store(0, Ordering::Relaxed);
-            *HOOK_CTRL.lock().unwrap() = None;
+            HOOK_MOD_BITS.store(0, Ordering::Relaxed);
+            *HOOK_KEY_TX.lock().unwrap() = None;
+            let _ = key_thread.join();
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
@@ -691,24 +770,34 @@ mod win_impl {
                 let vk = kb.vkCode;
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
                 let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
-                // Ctrl+Alt+Pause/Break or ScrollLock releases Input Lock immediately.
-                if down && (vk == 0x91 || (vk == 0x13 && (current_metastate() & (2 | 4096)) == (2 | 4096))) {
-                    HOOK_CAPTURE.store(false, Ordering::Relaxed);
-                    let _ = ClipCursor(None);
-                    return CallNextHookEx(None, code, wparam, lparam);
-                }
-                // In Input Lock mode, forward ALL keys (down & up) straight to UhidKeyboard
-                // so modifiers (Alt, Ctrl, Win) never desync or get stuck.
                 if down || up {
+                    let mod_bit = vk_mod_bit(vk);
+                    let bits = if mod_bit != 0 {
+                        if down {
+                            HOOK_MOD_BITS.fetch_or(mod_bit, Ordering::Relaxed) | mod_bit
+                        } else {
+                            HOOK_MOD_BITS.fetch_and(!mod_bit, Ordering::Relaxed) & !mod_bit
+                        }
+                    } else {
+                        HOOK_MOD_BITS.load(Ordering::Relaxed)
+                    };
+                    let meta = hook_mods_to_metastate(bits);
+
+                    // Ctrl+Alt+Pause/Break or ScrollLock releases Input Lock immediately.
+                    if down && (vk == 0x91 || (vk == 0x13 && (meta & (2 | 4096)) == (2 | 4096))) {
+                        HOOK_CAPTURE.store(false, Ordering::Relaxed);
+                        release_held_hook_modifiers();
+                        let _ = ClipCursor(None);
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    }
+
+                    // Queue non-blockingly so WH_KEYBOARD_LL never hits Windows's LowLevelHooksTimeout.
                     let kc = vk_to_android_keycode(vk);
                     if kc != 0 {
-                        let meta = current_metastate();
                         let payload = encode_key_event(if down { 1 } else { 0 }, kc, meta, 0);
-                        if let Ok(guard) = HOOK_CTRL.lock() {
-                            if let Some(ref ctrl) = *guard {
-                                if let Ok(mut w) = ctrl.lock() {
-                                    let _ = w.send(MSG_KEY_EVENT, &payload);
-                                }
+                        if let Ok(guard) = HOOK_KEY_TX.try_lock() {
+                            if let Some(ref tx) = *guard {
+                                let _ = tx.try_send(payload);
                             }
                         }
                         return LRESULT(1);
@@ -755,6 +844,7 @@ mod win_impl {
                     return LRESULT(0);
                 }
                 WM_KILLFOCUS => {
+                    release_held_hook_modifiers();
                     let _ = ClipCursor(None);
                 }
                 WM_CLOSE | WM_DESTROY => {
@@ -807,6 +897,9 @@ mod win_impl {
                 WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
                     let vk = wparam.0 as u32;
                     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                    if msg == WM_SYSKEYDOWN && vk == 0x73 && !HOOK_CAPTURE.load(Ordering::Relaxed) {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
                     if down && vk == 0x7A {
                         toggle_fullscreen(hwnd, st);
                         return LRESULT(0);
@@ -819,6 +912,7 @@ mod win_impl {
                             let _ = w.send(MSG_KEY_EVENT, &payload);
                         }
                     }
+                    return LRESULT(0);
                 }
                 _ => {}
             }
