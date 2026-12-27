@@ -307,9 +307,6 @@ mod win_impl {
             let _ = ShowWindow(hwnd, SW_SHOW);
 
             // Position & show the transparent Fluent Pill Tauri overlay centered at the top.
-            if cursor_clipped {
-                let _ = ClipCursor(None);
-            }
             if let Some(bar_win) = params.app.get_webview_window("topbar") {
                 let x = ((screen_w - BAR_W) / 2).max(0);
                 let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(x, 0)));
@@ -376,20 +373,14 @@ mod win_impl {
                         if !bar_visible {
                             bar_visible = true;
                             changed = true;
-                            if cursor_clipped {
-                let _ = ClipCursor(None);
-            }
-            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                            if let Some(bar_win) = params.app.get_webview_window("topbar") {
                                 let _ = bar_win.show();
                             }
                         }
                     } else if bar_visible && bar_last_hover.elapsed() > Duration::from_millis(1800) {
                         bar_visible = false;
                         changed = true;
-                        if cursor_clipped {
-                let _ = ClipCursor(None);
-            }
-            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                        if let Some(bar_win) = params.app.get_webview_window("topbar") {
                             let _ = bar_win.hide();
                         }
                     }
