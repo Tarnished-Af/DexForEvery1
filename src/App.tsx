@@ -78,6 +78,19 @@ export default function App() {
   const [audio, setAudio] = useState(true);
   const [screenOff, setScreenOff] = useState(false);
   const [fullscreen, setFullscreen] = useState(true);
+  const [releaseKey, setReleaseKey] = useState<{ vk: number; mods: number; label: string }>(() => {
+    try {
+      const saved = localStorage.getItem("dex4e1_release_key");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (typeof parsed.vk === "number" && typeof parsed.mods === "number" && typeof parsed.label === "string") {
+          return parsed;
+        }
+      }
+    } catch {}
+    return { vk: 0x91, mods: 0, label: "ScrollLock" };
+  });
+  const [recordingRelease, setRecordingRelease] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -102,6 +115,54 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("dex4e1_theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("dex4e1_release_key", JSON.stringify(releaseKey));
+    invoke("set_release_keybind", { vk: releaseKey.vk, mods: releaseKey.mods }).catch(() => {});
+  }, [releaseKey]);
+
+  useEffect(() => {
+    if (!recordingRelease) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        setRecordingRelease(false);
+        return;
+      }
+      // Map Right/Left modifiers to distinct Win32 VK codes so e.g. Right Ctrl can be bound alone.
+      let vk = e.keyCode;
+      if (e.code === "ControlRight") vk = 0xa3;
+      else if (e.code === "ControlLeft") vk = 0xa2;
+      else if (e.code === "AltRight") vk = 0xa5;
+      else if (e.code === "AltLeft") vk = 0xa4;
+      else if (e.code === "ShiftRight") vk = 0xa1;
+      else if (e.code === "ShiftLeft") vk = 0xa0;
+      if (!vk) return;
+
+      const isModOnly = vk === 0xa0 || vk === 0xa1 || vk === 0xa2 || vk === 0xa3 || vk === 0xa4 || vk === 0xa5;
+      const mods = isModOnly
+        ? 0
+        : (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0);
+      const parts: string[] = [];
+      if (mods & 1) parts.push("Ctrl");
+      if (mods & 2) parts.push("Alt");
+      if (mods & 4) parts.push("Shift");
+      const keyLabel =
+        e.code === "ControlRight" ? "Right Ctrl" :
+        e.code === "ControlLeft" ? "Left Ctrl" :
+        e.code === "AltRight" ? "Right Alt" :
+        e.code === "AltLeft" ? "Left Alt" :
+        e.code === "ShiftRight" ? "Right Shift" :
+        e.code === "ShiftLeft" ? "Left Shift" :
+        e.key.length === 1 ? e.key.toUpperCase() : e.code;
+      parts.push(keyLabel);
+      setReleaseKey({ vk, mods, label: parts.join("+") });
+      setRecordingRelease(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingRelease]);
 
   useEffect(() => {
     localStorage.setItem("dex4e1_port", String(port));
@@ -662,6 +723,40 @@ export default function App() {
                         {t.name}
                       </button>
                     ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-[var(--border)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--muted)]">Input Lock Release Key</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setRecordingRelease((r) => !r)}
+                        className="px-2.5 py-1.5 rounded-lg border font-mono text-xs cursor-pointer transition-colors"
+                        style={{
+                          borderColor: recordingRelease ? "var(--accent)" : "var(--border)",
+                          background: "var(--surface-elevated)",
+                        }}
+                      >
+                        {recordingRelease ? "Press any key..." : releaseKey.label}
+                      </button>
+                      {releaseKey.vk !== 0x91 || releaseKey.mods !== 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRecordingRelease(false);
+                            setReleaseKey({ vk: 0x91, mods: 0, label: "ScrollLock" });
+                          }}
+                          className="px-2 py-1.5 rounded-lg border border-[var(--border)] text-[var(--muted)] hover:text-[var(--fg)] text-xs cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-[var(--muted)]">
+                    Releases mouse &amp; key capture and opens the top bar (Ctrl+Alt+Pause always works as fallback).
                   </div>
                 </div>
 

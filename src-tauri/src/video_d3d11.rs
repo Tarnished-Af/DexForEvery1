@@ -110,6 +110,13 @@ pub fn set_hook_capture(enabled: bool) {
     let _ = enabled;
 }
 
+pub fn set_release_keybind(vk: u32, mods: u32) {
+    #[cfg(windows)]
+    win_impl::set_release_keybind(vk, mods);
+    #[cfg(not(windows))]
+    let _ = (vk, mods);
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -198,6 +205,9 @@ mod win_impl {
     static HOOK_PID: AtomicU32 = AtomicU32::new(0);
     static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
     static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
+    // Configurable Input Lock release keybind: default ScrollLock (0x91), mods bitmask: 1=Ctrl, 2=Alt, 4=Shift.
+    static HOOK_RELEASE_VK: AtomicU32 = AtomicU32::new(0x91);
+    static HOOK_RELEASE_MODS: AtomicU32 = AtomicU32::new(0);
     static HOOK_KEY_TX: Mutex<Option<mpsc::SyncSender<[u8; 10]>>> = Mutex::new(None);
 
     unsafe fn force_focus(hwnd: HWND) {
@@ -234,6 +244,13 @@ mod win_impl {
         HOOK_CAPTURE.store(enabled, Ordering::Relaxed);
         if !enabled {
             release_held_hook_modifiers();
+        }
+    }
+
+    pub fn set_release_keybind(vk: u32, mods: u32) {
+        if vk != 0 {
+            HOOK_RELEASE_VK.store(vk, Ordering::Relaxed);
+            HOOK_RELEASE_MODS.store(mods & 0x7, Ordering::Relaxed);
         }
     }
 
@@ -887,8 +904,15 @@ mod win_impl {
                     };
                     let meta = hook_mods_to_metastate(bits);
 
-                    // Ctrl+Alt+Pause/Break or ScrollLock releases Input Lock immediately.
-                    if down && (vk == 0x91 || (vk == 0x13 && (meta & (2 | 4096)) == (2 | 4096))) {
+                    // User-configured release keybind (default ScrollLock) or emergency Ctrl+Alt+Pause releases Input Lock.
+                    let rel_vk = HOOK_RELEASE_VK.load(Ordering::Relaxed);
+                    let rel_mods = HOOK_RELEASE_MODS.load(Ordering::Relaxed);
+                    let held_mods = (if (bits & 0x03) != 0 { 1 } else { 0 })
+                        | (if (bits & 0x30) != 0 { 2 } else { 0 })
+                        | (if (bits & 0x0C) != 0 { 4 } else { 0 });
+                    let user_release = down && rel_vk != 0 && vk == rel_vk && (held_mods & rel_mods) == rel_mods;
+                    let emergency_release = down && vk == 0x13 && (meta & (2 | 4096)) == (2 | 4096);
+                    if user_release || emergency_release {
                         HOOK_CAPTURE.store(false, Ordering::Relaxed);
                         release_held_hook_modifiers();
                         let _ = ClipCursor(None);

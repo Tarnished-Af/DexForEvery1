@@ -62,6 +62,11 @@ fn topbar_action(mgr: State<'_, SessionManager>, action: String) {
     mgr.topbar_action(&action);
 }
 
+#[tauri::command]
+fn set_release_keybind(vk: u32, mods: u32) {
+    video_d3d11::set_release_keybind(vk, mods);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let devices: DeviceMap = Arc::new(Mutex::new(HashMap::new()));
@@ -84,6 +89,7 @@ pub fn run() {
             request_keyframe,
             clear_saved_tokens,
             topbar_action,
+            set_release_keybind,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DexForEvery1");
