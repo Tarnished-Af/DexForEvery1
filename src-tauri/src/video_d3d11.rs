@@ -110,6 +110,17 @@ pub fn set_hook_capture(enabled: bool) {
     let _ = enabled;
 }
 
+pub fn is_hook_capture() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::is_hook_capture()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 pub fn set_release_keybind(vk: u32, mods: u32) {
     #[cfg(windows)]
     win_impl::set_release_keybind(vk, mods);
@@ -201,7 +212,6 @@ mod win_impl {
     }
 
     static HOOK_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-    static HOOK_TOPBAR_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static HOOK_PID: AtomicU32 = AtomicU32::new(0);
     static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
     static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
@@ -245,6 +255,10 @@ mod win_impl {
         if !enabled {
             release_held_hook_modifiers();
         }
+    }
+
+    pub fn is_hook_capture() -> bool {
+        HOOK_CAPTURE.load(Ordering::Relaxed)
     }
 
     pub fn set_release_keybind(vk: u32, mods: u32) {
@@ -431,12 +445,9 @@ mod win_impl {
 
             // Position & show the transparent Fluent Pill Tauri overlay centered at the top.
             // Mark it WS_EX_NOACTIVATE so showing/clicking the pill does not steal focus from DeX.
-            HOOK_TOPBAR_HWND.store(0, Ordering::Relaxed);
             if let Some(bar_win) = params.app.get_webview_window("topbar") {
                 if let Ok(bh) = bar_win.hwnd() {
-                    let raw = bh.0 as isize;
-                    HOOK_TOPBAR_HWND.store(raw, Ordering::Relaxed);
-                    let bar_hwnd = HWND(raw as *mut c_void);
+                    let bar_hwnd = HWND(bh.0 as *mut c_void);
                     let ex = GetWindowLongPtrW(bar_hwnd, GWL_EXSTYLE);
                     SetWindowLongPtrW(bar_hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
                 }
@@ -648,7 +659,6 @@ mod win_impl {
             let _ = hook_thread.join();
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
             HOOK_MAIN_HWND.store(0, Ordering::Relaxed);
-            HOOK_TOPBAR_HWND.store(0, Ordering::Relaxed);
             HOOK_PID.store(0, Ordering::Relaxed);
             HOOK_MOD_BITS.store(0, Ordering::Relaxed);
             *HOOK_KEY_TX.lock().unwrap() = None;
@@ -878,15 +888,9 @@ mod win_impl {
     }
 
     unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 && HOOK_CAPTURE.load(Ordering::Relaxed) {
-            let fg_hwnd = GetForegroundWindow();
-            let fg = fg_hwnd.0 as isize;
-            let target = HOOK_MAIN_HWND.load(Ordering::Relaxed);
-            let bar = HOOK_TOPBAR_HWND.load(Ordering::Relaxed);
-            let my_pid = HOOK_PID.load(Ordering::Relaxed);
-            let mut fg_pid = 0u32;
-            let _ = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
-            if target != 0 && (fg == target || (bar != 0 && fg == bar) || (my_pid != 0 && fg_pid == my_pid)) {
+        // When Input Lock (Keys On) is explicitly active, capture keys unconditionally until the
+        // user presses their Release Keybind (or Ctrl+Alt+Pause), avoiding Windows foreground races.
+        if code >= 0 && HOOK_CAPTURE.load(Ordering::Relaxed) && HOOK_MAIN_HWND.load(Ordering::Relaxed) != 0 {
                 let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let vk = kb.vkCode;
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
@@ -931,7 +935,6 @@ mod win_impl {
                         return LRESULT(1);
                     }
                 }
-            }
         }
         CallNextHookEx(None, code, wparam, lparam)
     }

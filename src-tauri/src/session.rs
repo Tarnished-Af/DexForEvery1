@@ -7,7 +7,9 @@ use crate::protocol::{
     MSG_SCREEN_POWER, MSG_WELCOME, PROTOCOL_VERSION, ROLE_AUD0, ROLE_CTRL, ROLE_VID0,
 };
 use crate::tokens::TokenStore;
-use crate::video_d3d11::{set_hook_capture, spawn_video_session, TopBarControls, VideoSessionParams};
+use crate::video_d3d11::{
+    is_hook_capture, set_hook_capture, spawn_video_session, TopBarControls, VideoSessionParams,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -180,7 +182,7 @@ impl SessionManager {
                     a.topbar.focus_main_req.store(true, Ordering::Relaxed);
                 }
                 "keys" => {
-                    let prev = a.topbar.keys_captured.load(Ordering::Relaxed);
+                    let prev = is_hook_capture();
                     let next = !prev;
                     a.topbar.keys_captured.store(next, Ordering::Relaxed);
                     set_hook_capture(next);
