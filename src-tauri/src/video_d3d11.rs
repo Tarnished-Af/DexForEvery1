@@ -1,6 +1,6 @@
 use crate::protocol::{
     encode_key_event, encode_mouse_button, encode_mouse_move, encode_mouse_scroll, write_frame,
-    MSG_BYE, MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE, MSG_MOUSE_SCROLL,
+    MSG_BYE, MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE, MSG_MOUSE_SCROLL, MSG_SCREEN_POWER,
 };
 use std::io::Read;
 use std::net::TcpStream;
@@ -15,9 +15,11 @@ pub struct VideoSessionParams {
     pub ctrl_writer: Arc<Mutex<TcpStream>>,
     pub stop: Arc<AtomicBool>,
     pub decoded_fps_x10: Arc<AtomicU32>,
+    pub audio_enabled: Arc<AtomicBool>,
+    pub screen_off: Arc<AtomicBool>,
 }
 
-/// Spawns the native video decoder + Win32/D3D11 display & input window.
+/// Spawns the native video decoder + Win32/D3D11 display & Remote Desktop top bar.
 pub fn spawn_video_session(
     vid_stream: TcpStream,
     params: VideoSessionParams,
@@ -29,7 +31,6 @@ pub fn spawn_video_session(
         }
         #[cfg(not(windows))]
         {
-            // Non-Windows host build: drain VID0 frames so protocol/session logic stays testable.
             let mut stream = vid_stream;
             let mut hdr = [0u8; 13];
             let mut buf = Vec::new();
@@ -43,8 +44,21 @@ pub fn spawn_video_session(
                     break;
                 }
             }
-            let _ = (&encode_key_event, &encode_mouse_button, &encode_mouse_move, &encode_mouse_scroll, &write_frame);
-            let _ = (MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE, MSG_MOUSE_SCROLL);
+            let _ = (
+                &encode_key_event,
+                &encode_mouse_button,
+                &encode_mouse_move,
+                &encode_mouse_scroll,
+                &write_frame,
+            );
+            let _ = (
+                MSG_BYE,
+                MSG_KEY_EVENT,
+                MSG_MOUSE_BUTTON,
+                MSG_MOUSE_MOVE,
+                MSG_MOUSE_SCROLL,
+                MSG_SCREEN_POWER,
+            );
         }
     })
 }
@@ -53,11 +67,13 @@ pub fn spawn_video_session(
 mod win_impl {
     use super::*;
     use std::ffi::c_void;
+    use std::fs::{self, File};
+    use std::io::BufWriter;
     use std::ptr;
     use std::sync::mpsc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use windows::core::{w, Interface};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -68,23 +84,35 @@ mod win_impl {
         IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_STRETCH,
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+        SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetSystemMetrics,
-        GetWindowLongPtrW, LoadCursorW, PeekMessageW, RegisterClassW, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-        GWL_STYLE, GWLP_USERDATA, HWND_TOP, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW,
+        CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA, HHOOK, HTCLIENT, HWND_TOP,
+        HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOW,
+        SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+        WS_POPUP, WS_VISIBLE,
     };
 
-    // Minimal FFmpeg C FFI (linked from FFMPEG_DIR\lib via build.rs — zero bindgen needed).
+    // Minimal FFmpeg C FFI (linked from FFMPEG_DIR\lib via build.rs).
     const AV_CODEC_ID_H264: i32 = 27;
     const AV_CODEC_ID_HEVC: i32 = 173;
     const AV_PIX_FMT_BGRA: i32 = 28;
     const SWS_FAST_BILINEAR: i32 = 1;
+
+    const BAR_W: i32 = 560;
+    const BAR_H: i32 = 34;
 
     #[repr(C)]
     struct AVCodec {
@@ -102,8 +130,6 @@ mod win_impl {
     struct SwsContext {
         _priv: [u8; 0],
     }
-
-    // Only the leading fields of AVFrame (FFmpeg 7.x ABI) are accessed via helper functions below.
     #[repr(C)]
     struct AVFrame {
         data: [*mut u8; 8],
@@ -142,19 +168,34 @@ mod win_impl {
         fn sws_freeContext(c: *mut SwsContext);
     }
 
+    struct BgraFrame {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    }
+
     struct WindowState {
+        main_hwnd: HWND,
+        bar_hwnd: HWND,
         width: u32,
         height: u32,
         buttons: u32,
         fullscreen: bool,
+        bar_pinned: bool,
+        bar_visible: bool,
+        bar_last_hover: Instant,
+        capture_keys: Arc<AtomicBool>,
+        audio_enabled: Arc<AtomicBool>,
+        screen_off: Arc<AtomicBool>,
+        screenshot_req: Arc<AtomicBool>,
         ctrl: Arc<Mutex<TcpStream>>,
         stop: Arc<AtomicBool>,
     }
 
-    struct BgraFrame {
-        width: u32,
-        data: Vec<u8>,
-    }
+    // Global state for the optional WH_KEYBOARD_LL keybind-capture hook (active only while Keys=ON & DeX focused).
+    static HOOK_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
+    static HOOK_CTRL: Mutex<Option<Arc<Mutex<TcpStream>>>> = Mutex::new(None);
 
     pub fn run_video_window(mut vid_stream: TcpStream, params: VideoSessionParams) {
         let (tx, rx) = mpsc::sync_channel::<BgraFrame>(2);
@@ -164,7 +205,6 @@ mod win_impl {
         let target_h = params.height;
         let fps_counter = params.decoded_fps_x10.clone();
 
-        // Decode thread: reads VID0 Annex-B frames -> FFmpeg -> BGRA -> render channel.
         let dec_thread = std::thread::spawn(move || unsafe {
             let codec_id = if codec_name.eq_ignore_ascii_case("h264") {
                 AV_CODEC_ID_H264
@@ -212,7 +252,6 @@ mod win_impl {
                 if av_new_packet(pkt, len as i32) < 0 {
                     break;
                 }
-                // Copy NAL into AVPacket->data (offset 24 on 64-bit FFmpeg 7.x).
                 let pkt_data_ptr = *(pkt as *const *mut u8).add(3);
                 ptr::copy_nonoverlapping(nal.as_ptr(), pkt_data_ptr, len);
 
@@ -253,6 +292,7 @@ mod win_impl {
                             );
                             let _ = tx.try_send(BgraFrame {
                                 width: target_w,
+                                height: target_h,
                                 data: bgra,
                             });
                             frames_in_window += 1;
@@ -278,7 +318,6 @@ mod win_impl {
             stop_dec.store(true, Ordering::Relaxed);
         });
 
-        // Win32 + D3D11 window loop
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("DexForEvery1Window");
@@ -292,22 +331,23 @@ mod win_impl {
             };
             let _ = RegisterClassW(&wc);
 
+            let bar_class = w!("DexForEvery1TopBar");
+            let bar_wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(bar_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: bar_class,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&bar_wc);
+
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
             let (style, wx, wy, ww, wh) = if params.fullscreen {
-                (
-                    WS_POPUP | WS_VISIBLE,
-                    0,
-                    0,
-                    GetSystemMetrics(SM_CXSCREEN),
-                    GetSystemMetrics(SM_CYSCREEN),
-                )
+                (WS_POPUP | WS_VISIBLE, 0, 0, screen_w, screen_h)
             } else {
-                (
-                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    1280,
-                    720,
-                )
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720)
             };
 
             let hwnd = match CreateWindowExW(
@@ -332,17 +372,59 @@ mod win_impl {
                 }
             };
 
+            let bar_x = (screen_w - BAR_W) / 2;
+            let bar_hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                bar_class,
+                w!("DexForEvery1 Bar"),
+                WS_POPUP,
+                bar_x,
+                0,
+                BAR_W,
+                BAR_H,
+                hwnd,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+
+            let capture_keys = Arc::new(AtomicBool::new(false));
+            let screenshot_req = Arc::new(AtomicBool::new(false));
+
             let state = Box::new(WindowState {
+                main_hwnd: hwnd,
+                bar_hwnd,
                 width: params.width,
                 height: params.height,
                 buttons: 0,
                 fullscreen: params.fullscreen,
+                bar_pinned: false,
+                bar_visible: true,
+                bar_last_hover: Instant::now(),
+                capture_keys: capture_keys.clone(),
+                audio_enabled: params.audio_enabled.clone(),
+                screen_off: params.screen_off.clone(),
+                screenshot_req: screenshot_req.clone(),
                 ctrl: params.ctrl_writer.clone(),
                 stop: params.stop.clone(),
             });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            if !bar_hwnd.0.is_null() {
+                SetWindowLongPtrW(bar_hwnd, GWLP_USERDATA, state_ptr as isize);
+                let _ = ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(bar_hwnd, None, true);
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
+
+            // Install low-level keyboard hook (only forwards when Keys=ON and DeX window is active).
+            HOOK_MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            HOOK_CAPTURE.store(false, Ordering::Relaxed);
+            *HOOK_CTRL.lock().unwrap() = Some(params.ctrl_writer.clone());
+            let kb_hook: Option<HHOOK> = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
+
+            let mut last_frame: Option<BgraFrame> = None;
 
             if let Some((_dev, ctx, swap)) = create_d3d11(hwnd, params.width, params.height) {
                 let mut msg = MSG::default();
@@ -351,6 +433,10 @@ mod win_impl {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
+
+                    // Auto-hide / reveal Remote Desktop top bar when cursor hits top-center edge.
+                    update_top_bar(&mut *state_ptr, screen_w);
+
                     if let Ok(frame) = rx.try_recv() {
                         if let Ok(backbuf) = swap.GetBuffer::<ID3D11Texture2D>(0) {
                             ctx.UpdateSubresource(
@@ -363,18 +449,96 @@ mod win_impl {
                             );
                             let _ = swap.Present(0, Default::default());
                         }
+                        if screenshot_req.swap(false, Ordering::Relaxed) {
+                            save_screenshot_png(&frame);
+                        }
+                        last_frame = Some(frame);
                     } else {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        if screenshot_req.swap(false, Ordering::Relaxed) {
+                            if let Some(ref f) = last_frame {
+                                save_screenshot_png(f);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                 }
             }
 
+            if let Some(h) = kb_hook {
+                let _ = UnhookWindowsHookEx(h);
+            }
+            HOOK_CAPTURE.store(false, Ordering::Relaxed);
+            HOOK_MAIN_HWND.store(0, Ordering::Relaxed);
+            *HOOK_CTRL.lock().unwrap() = None;
+
+            if !bar_hwnd.0.is_null() {
+                SetWindowLongPtrW(bar_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(bar_hwnd);
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
             drop(Box::from_raw(state_ptr));
         }
 
         params.stop.store(true, Ordering::Relaxed);
         let _ = dec_thread.join();
+    }
+
+    unsafe fn update_top_bar(st: &mut WindowState, screen_w: i32) {
+        if st.bar_hwnd.0.is_null() {
+            return;
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return;
+        }
+        let bar_left = (screen_w - BAR_W) / 2;
+        let bar_right = bar_left + BAR_W;
+        let in_trigger = pt.x >= bar_left && pt.x <= bar_right && pt.y <= if st.bar_visible { BAR_H + 6 } else { 6 };
+
+        if in_trigger {
+            st.bar_last_hover = Instant::now();
+            if !st.bar_visible {
+                st.bar_visible = true;
+                let _ = SetWindowPos(
+                    st.bar_hwnd,
+                    HWND_TOPMOST,
+                    bar_left,
+                    0,
+                    BAR_W,
+                    BAR_H,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = InvalidateRect(st.bar_hwnd, None, true);
+            }
+        } else if !st.bar_pinned && st.bar_visible && st.bar_last_hover.elapsed() > Duration::from_millis(2200) {
+            st.bar_visible = false;
+            let _ = ShowWindow(st.bar_hwnd, SW_HIDE);
+        }
+    }
+
+    fn save_screenshot_png(frame: &BgraFrame) {
+        let mut dir = dirs::picture_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        dir.push("DexForEvery1");
+        let _ = fs::create_dir_all(&dir);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("dex_{ts}.png"));
+        let Ok(file) = File::create(path) else { return };
+        let w = BufWriter::new(file);
+        let mut enc = png::Encoder::new(w, frame.width, frame.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let Ok(mut writer) = enc.write_header() else { return };
+        // Convert BGRA -> RGBA
+        let mut rgba = frame.data.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        let _ = writer.write_image_data(&rgba);
     }
 
     unsafe fn create_d3d11(
@@ -435,7 +599,7 @@ mod win_impl {
 
     fn vk_to_android_keycode(vk: u32) -> u32 {
         match vk {
-            0x08 => 67,  // Backspace -> KEYCODE_DEL
+            0x08 => 67,  // Backspace
             0x09 => 61,  // Tab
             0x0D => 66,  // Enter
             0x10 => 59,  // Shift
@@ -451,21 +615,23 @@ mod win_impl {
             0x26 => 19,  // Up
             0x27 => 22,  // Right
             0x28 => 20,  // Down
-            0x2E => 112, // Delete -> KEYCODE_FORWARD_DEL
-            0x30..=0x39 => 7 + (vk - 0x30),    // 0-9
-            0x41..=0x5A => 29 + (vk - 0x41),   // A-Z
-            0x70..=0x7B => 131 + (vk - 0x70),  // F1-F12
-            0xBA => 74,  // ;
-            0xBB => 70,  // =
-            0xBC => 55,  // ,
-            0xBD => 69,  // -
-            0xBE => 56,  // .
-            0xBF => 76,  // /
-            0xC0 => 68,  // `
-            0xDB => 71,  // [
-            0xDC => 73,  // \
-            0xDD => 72,  // ]
-            0xDE => 75,  // '
+            0x2E => 112, // Delete
+            0x30..=0x39 => 7 + (vk - 0x30),
+            0x41..=0x5A => 29 + (vk - 0x41),
+            0x5B => 117, // Left Win -> META_LEFT
+            0x5C => 118, // Right Win -> META_RIGHT
+            0x70..=0x7B => 131 + (vk - 0x70),
+            0xBA => 74,
+            0xBB => 70,
+            0xBC => 55,
+            0xBD => 69,
+            0xBE => 56,
+            0xBF => 76,
+            0xC0 => 68,
+            0xDB => 71,
+            0xDC => 73,
+            0xDD => 72,
+            0xDE => 75,
             _ => 0,
         }
     }
@@ -473,13 +639,13 @@ mod win_impl {
     unsafe fn current_metastate() -> u32 {
         let mut meta = 0u32;
         if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 1; // META_SHIFT_ON
+            meta |= 1;
         }
         if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 2; // META_ALT_ON
+            meta |= 2;
         }
         if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 4096; // META_CTRL_ON
+            meta |= 4096;
         }
         meta
     }
@@ -511,6 +677,151 @@ mod win_impl {
         }
     }
 
+    unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && HOOK_CAPTURE.load(Ordering::Relaxed) {
+            let fg = GetForegroundWindow();
+            let target = HOOK_MAIN_HWND.load(Ordering::Relaxed);
+            if target != 0 && fg.0 as isize == target {
+                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let vk = kb.vkCode;
+                let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+                let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
+                // Ctrl+Alt+Pause/Break releases keybind capture immediately.
+                if down && vk == 0x13 && (current_metastate() & (2 | 4096)) == (2 | 4096) {
+                    HOOK_CAPTURE.store(false, Ordering::Relaxed);
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+                // Intercept system keys (Win, Alt+Tab, Alt+F4) so they go straight to Samsung DeX.
+                let is_win = vk == 0x5B || vk == 0x5C;
+                let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let is_alt_combo = alt_down && (vk == 0x09 || vk == 0x73); // Alt+Tab, Alt+F4
+                if (is_win || is_alt_combo) && (down || up) {
+                    let kc = vk_to_android_keycode(vk);
+                    if kc != 0 {
+                        let meta = current_metastate() | if is_win { 65536 } else { 0 };
+                        let payload = encode_key_event(if down { 1 } else { 0 }, kc, meta, 0);
+                        if let Ok(guard) = HOOK_CTRL.lock() {
+                            if let Some(ref ctrl) = *guard {
+                                if let Ok(mut s) = ctrl.lock() {
+                                    let _ = write_frame(&mut *s, MSG_KEY_EVENT, &payload);
+                                }
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+
+    // 8 equal slots across BAR_W (560 / 8 = 70 px each)
+    const BAR_SLOTS: i32 = 8;
+
+    unsafe extern "system" fn bar_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            match msg {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let bg = CreateSolidBrush(COLORREF(0x00241C16)); // dark One UI slate (BGR)
+                    let full = RECT { left: 0, top: 0, right: BAR_W, bottom: BAR_H };
+                    FillRect(hdc, &full, bg);
+                    let _ = DeleteObject(bg);
+
+                    let slot_w = BAR_W / BAR_SLOTS;
+                    let labels = [
+                        if st.bar_pinned { "PIN*" } else { "PIN" },
+                        if HOOK_CAPTURE.load(Ordering::Relaxed) { "KEYS*" } else { "KEYS" },
+                        if st.audio_enabled.load(Ordering::Relaxed) { "AUD" } else { "MUTE" },
+                        if st.screen_off.load(Ordering::Relaxed) { "SCR0" } else { "SCR1" },
+                        "SHOT",
+                        " _ ",
+                        if st.fullscreen { "WIN" } else { "FULL" },
+                        " X ",
+                    ];
+
+                    SetBkMode(hdc, TRANSPARENT);
+                    for (i, label) in labels.iter().enumerate() {
+                        let mut rc = RECT {
+                            left: i as i32 * slot_w,
+                            top: 0,
+                            right: (i as i32 + 1) * slot_w,
+                            bottom: BAR_H,
+                        };
+                        if i == 7 {
+                            let red = CreateSolidBrush(COLORREF(0x003B2A9E));
+                            FillRect(hdc, &rc, red);
+                            let _ = DeleteObject(red);
+                        } else if (i == 0 && st.bar_pinned) || (i == 1 && HOOK_CAPTURE.load(Ordering::Relaxed)) {
+                            let blue = CreateSolidBrush(COLORREF(0x00C35912)); // One UI blue (BGR)
+                            FillRect(hdc, &rc, blue);
+                            let _ = DeleteObject(blue);
+                        }
+                        SetTextColor(hdc, COLORREF(0x00F5F5F5));
+                        let mut wide: Vec<u16> = label.encode_utf16().collect();
+                        DrawTextW(hdc, &mut wide, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN => {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let slot = (x / (BAR_W / BAR_SLOTS)).clamp(0, BAR_SLOTS - 1);
+                    match slot {
+                        0 => {
+                            st.bar_pinned = !st.bar_pinned;
+                        }
+                        1 => {
+                            let next = !HOOK_CAPTURE.load(Ordering::Relaxed);
+                            HOOK_CAPTURE.store(next, Ordering::Relaxed);
+                            st.capture_keys.store(next, Ordering::Relaxed);
+                        }
+                        2 => {
+                            let next = !st.audio_enabled.load(Ordering::Relaxed);
+                            st.audio_enabled.store(next, Ordering::Relaxed);
+                        }
+                        3 => {
+                            let next = !st.screen_off.load(Ordering::Relaxed);
+                            st.screen_off.store(next, Ordering::Relaxed);
+                            if let Ok(mut s) = st.ctrl.lock() {
+                                let _ = write_frame(&mut *s, MSG_SCREEN_POWER, &[if next { 0 } else { 1 }]);
+                            }
+                        }
+                        4 => {
+                            st.screenshot_req.store(true, Ordering::Relaxed);
+                        }
+                        5 => {
+                            let _ = ShowWindow(st.main_hwnd, SW_MINIMIZE);
+                        }
+                        6 => {
+                            toggle_fullscreen(st.main_hwnd, st);
+                        }
+                        7 => {
+                            st.stop.store(true, Ordering::Relaxed);
+                            if let Ok(mut s) = st.ctrl.lock() {
+                                let _ = write_frame(&mut *s, MSG_BYE, &[]);
+                                let _ = s.shutdown(std::net::Shutdown::Both);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let _ = InvalidateRect(hwnd, None, true);
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -521,6 +832,13 @@ mod win_impl {
         if !ptr.is_null() {
             let st = &mut *ptr;
             match msg {
+                WM_SETCURSOR => {
+                    // Hide Windows cursor over DeX canvas so only the native Samsung DeX cursor shows.
+                    if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                        SetCursor(None);
+                        return LRESULT(1);
+                    }
+                }
                 WM_CLOSE | WM_DESTROY => {
                     st.stop.store(true, Ordering::Relaxed);
                     if let Ok(mut s) = st.ctrl.lock() {
@@ -566,7 +884,6 @@ mod win_impl {
                 WM_KEYDOWN | WM_KEYUP => {
                     let vk = wparam.0 as u32;
                     if msg == WM_KEYDOWN && vk == 0x7A {
-                        // F11 toggles fullscreen/windowed
                         toggle_fullscreen(hwnd, st);
                         return LRESULT(0);
                     }

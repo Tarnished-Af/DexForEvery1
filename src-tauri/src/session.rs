@@ -1,8 +1,9 @@
 use crate::audio::spawn_audio_thread;
+use crate::clipboard;
 use crate::protocol::{
-    decode_hex_16, read_frame, write_frame, HelloMsg, WelcomeMsg, MSG_BYE, MSG_HELLO, MSG_PING,
-    MSG_PONG, MSG_REQUEST_KEYFRAME, MSG_SCREEN_POWER, MSG_WELCOME, PROTOCOL_VERSION, ROLE_AUD0,
-    ROLE_CTRL, ROLE_VID0,
+    decode_hex_16, read_frame, write_frame, HelloMsg, WelcomeMsg, MSG_BYE, MSG_CLIPBOARD_SET,
+    MSG_HELLO, MSG_PING, MSG_PONG, MSG_REQUEST_KEYFRAME, MSG_SCREEN_POWER, MSG_WELCOME,
+    PROTOCOL_VERSION, ROLE_AUD0, ROLE_CTRL, ROLE_VID0,
 };
 use crate::tokens::TokenStore;
 use crate::video_d3d11::{spawn_video_session, VideoSessionParams};
@@ -283,6 +284,7 @@ impl SessionManager {
         let stop = Arc::new(AtomicBool::new(false));
         let ctrl_writer = Arc::new(Mutex::new(ctrl));
         let audio_enabled = Arc::new(AtomicBool::new(aud_sock.is_some()));
+        let screen_off_flag = Arc::new(AtomicBool::new(cfg.screen_off));
         let decoded_fps_x10 = Arc::new(AtomicU32::new(0));
         let state = Arc::new(Mutex::new(SessionState {
             connected: true,
@@ -300,7 +302,7 @@ impl SessionManager {
 
         let _ = app.emit("dex4e1://session", state.lock().unwrap().clone());
 
-        // Start native video window + decoder thread
+        // Start native video window + Remote Desktop top bar + decoder thread
         let _vid_handle = spawn_video_session(
             vid,
             VideoSessionParams {
@@ -311,6 +313,8 @@ impl SessionManager {
                 ctrl_writer: ctrl_writer.clone(),
                 stop: stop.clone(),
                 decoded_fps_x10: decoded_fps_x10.clone(),
+                audio_enabled: audio_enabled.clone(),
+                screen_off: screen_off_flag.clone(),
             },
         );
 
@@ -319,11 +323,41 @@ impl SessionManager {
             let _aud_handle = spawn_audio_thread(a, stop.clone(), audio_enabled.clone());
         }
 
-        // Start PING/PONG RTT + status emitter thread
+        // Start Windows -> Phone clipboard watcher thread
+        let stop_clip = stop.clone();
+        let writer_clip = ctrl_writer.clone();
+        let last_clip_sent = Arc::new(Mutex::new(String::new()));
+        let last_clip_recv = last_clip_sent.clone();
+        std::thread::spawn(move || {
+            let mut last_seq = clipboard::sequence_number();
+            while !stop_clip.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(400));
+                let seq = clipboard::sequence_number();
+                if seq != last_seq {
+                    last_seq = seq;
+                    if let Some(text) = clipboard::get_text() {
+                        if !text.is_empty() {
+                            let mut guard = last_clip_sent.lock().unwrap();
+                            if *guard != text {
+                                *guard = text.clone();
+                                drop(guard);
+                                if let Ok(mut w) = writer_clip.lock() {
+                                    let _ = write_frame(&mut *w, MSG_CLIPBOARD_SET, text.as_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Start PING/PONG RTT + phone->PC clipboard + status emitter thread
         let stop_ping = stop.clone();
         let writer_ping = ctrl_writer.clone();
         let state_ping = state.clone();
         let fps_ping = decoded_fps_x10.clone();
+        let audio_ping = audio_enabled.clone();
+        let screen_ping = screen_off_flag.clone();
         let app_ping = app.clone();
         std::thread::spawn(move || {
             let mut reader = ctrl_reader;
@@ -335,18 +369,37 @@ impl SessionManager {
                         break;
                     }
                 }
-                match read_frame(&mut reader) {
-                    Ok((MSG_PONG, data)) if data.len() == 8 => {
-                        let echoed = i64::from_be_bytes(data.try_into().unwrap());
-                        let rtt = (origin.elapsed().as_micros() as i64 - echoed) as f32 / 1000.0;
-                        let mut st = state_ping.lock().unwrap();
-                        st.rtt_ms = rtt.max(0.0);
-                        st.decoded_fps = fps_ping.load(Ordering::Relaxed) as f32 / 10.0;
-                        let _ = app_ping.emit("dex4e1://session", st.clone());
+                loop {
+                    match read_frame(&mut reader) {
+                        Ok((MSG_PONG, data)) if data.len() == 8 => {
+                            let echoed = i64::from_be_bytes(data.try_into().unwrap());
+                            let rtt = (origin.elapsed().as_micros() as i64 - echoed) as f32 / 1000.0;
+                            let mut st = state_ping.lock().unwrap();
+                            st.rtt_ms = rtt.max(0.0);
+                            st.decoded_fps = fps_ping.load(Ordering::Relaxed) as f32 / 10.0;
+                            st.audio_active = audio_ping.load(Ordering::Relaxed);
+                            st.screen_off = screen_ping.load(Ordering::Relaxed);
+                            let _ = app_ping.emit("dex4e1://session", st.clone());
+                            break;
+                        }
+                        Ok((MSG_CLIPBOARD_SET, data)) => {
+                            if let Ok(text) = String::from_utf8(data) {
+                                if !text.is_empty() {
+                                    *last_clip_recv.lock().unwrap() = text.clone();
+                                    clipboard::set_text(&text);
+                                }
+                            }
+                        }
+                        Ok((MSG_BYE, _)) => {
+                            stop_ping.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            stop_ping.store(true, Ordering::Relaxed);
+                            break;
+                        }
                     }
-                    Ok((MSG_BYE, _)) => break,
-                    Ok(_) => {}
-                    Err(_) => break,
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
