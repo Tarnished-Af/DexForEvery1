@@ -69,13 +69,15 @@ mod win_impl {
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetWindowLongPtrW,
-        PeekMessageW, RegisterClassW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, MSG, PM_REMOVE, SW_SHOW,
-        WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetSystemMetrics,
+        GetWindowLongPtrW, LoadCursorW, PeekMessageW, RegisterClassW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+        GWLP_STYLE, GWLP_USERDATA, HWND_TOP, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     // Minimal FFmpeg C FFI (linked from FFMPEG_DIR\lib via build.rs — zero bindgen needed).
@@ -144,13 +146,13 @@ mod win_impl {
         width: u32,
         height: u32,
         buttons: u32,
+        fullscreen: bool,
         ctrl: Arc<Mutex<TcpStream>>,
         stop: Arc<AtomicBool>,
     }
 
     struct BgraFrame {
         width: u32,
-        height: u32,
         data: Vec<u8>,
     }
 
@@ -251,7 +253,6 @@ mod win_impl {
                             );
                             let _ = tx.try_send(BgraFrame {
                                 width: target_w,
-                                height: target_h,
                                 data: bgra,
                             });
                             frames_in_window += 1;
@@ -285,15 +286,28 @@ mod win_impl {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
 
-            let style = if params.fullscreen {
-                WS_POPUP | WS_VISIBLE
+            let (style, wx, wy, ww, wh) = if params.fullscreen {
+                (
+                    WS_POPUP | WS_VISIBLE,
+                    0,
+                    0,
+                    GetSystemMetrics(SM_CXSCREEN),
+                    GetSystemMetrics(SM_CYSCREEN),
+                )
             } else {
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE
+                (
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    1280,
+                    720,
+                )
             };
 
             let hwnd = match CreateWindowExW(
@@ -301,10 +315,10 @@ mod win_impl {
                 class_name,
                 w!("DexForEvery1 — Samsung DeX"),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                params.width as i32,
-                params.height as i32,
+                wx,
+                wy,
+                ww,
+                wh,
                 None,
                 None,
                 hinst,
@@ -322,6 +336,7 @@ mod win_impl {
                 width: params.width,
                 height: params.height,
                 buttons: 0,
+                fullscreen: params.fullscreen,
                 ctrl: params.ctrl_writer.clone(),
                 stop: params.stop.clone(),
             });
@@ -420,19 +435,79 @@ mod win_impl {
 
     fn vk_to_android_keycode(vk: u32) -> u32 {
         match vk {
-            0x08 => 67, // Backspace -> KEYCODE_DEL
-            0x09 => 61, // Tab
-            0x0D => 66, // Enter
-            0x1B => 111,// Escape
-            0x20 => 62, // Space
-            0x25 => 21, // Left
-            0x26 => 19, // Up
-            0x27 => 22, // Right
-            0x28 => 20, // Down
-            0x2E => 112,// Delete -> KEYCODE_FORWARD_DEL
-            0x30..=0x39 => 7 + (vk - 0x30),   // 0-9
-            0x41..=0x5A => 29 + (vk - 0x41),  // A-Z
+            0x08 => 67,  // Backspace -> KEYCODE_DEL
+            0x09 => 61,  // Tab
+            0x0D => 66,  // Enter
+            0x10 => 59,  // Shift
+            0x11 => 113, // Ctrl
+            0x12 => 57,  // Alt
+            0x1B => 111, // Escape
+            0x20 => 62,  // Space
+            0x21 => 92,  // Page Up
+            0x22 => 93,  // Page Down
+            0x23 => 123, // End
+            0x24 => 122, // Home
+            0x25 => 21,  // Left
+            0x26 => 19,  // Up
+            0x27 => 22,  // Right
+            0x28 => 20,  // Down
+            0x2E => 112, // Delete -> KEYCODE_FORWARD_DEL
+            0x30..=0x39 => 7 + (vk - 0x30),    // 0-9
+            0x41..=0x5A => 29 + (vk - 0x41),   // A-Z
+            0x70..=0x7B => 131 + (vk - 0x70),  // F1-F12
+            0xBA => 74,  // ;
+            0xBB => 70,  // =
+            0xBC => 55,  // ,
+            0xBD => 69,  // -
+            0xBE => 56,  // .
+            0xBF => 76,  // /
+            0xC0 => 68,  // `
+            0xDB => 71,  // [
+            0xDC => 73,  // \
+            0xDD => 72,  // ]
+            0xDE => 75,  // '
             _ => 0,
+        }
+    }
+
+    unsafe fn current_metastate() -> u32 {
+        let mut meta = 0u32;
+        if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+            meta |= 1; // META_SHIFT_ON
+        }
+        if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+            meta |= 2; // META_ALT_ON
+        }
+        if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+            meta |= 4096; // META_CTRL_ON
+        }
+        meta
+    }
+
+    unsafe fn toggle_fullscreen(hwnd: HWND, st: &mut WindowState) {
+        st.fullscreen = !st.fullscreen;
+        if st.fullscreen {
+            SetWindowLongPtrW(hwnd, GWLP_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        } else {
+            SetWindowLongPtrW(hwnd, GWLP_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                80,
+                60,
+                1280,
+                720,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
         }
     }
 
@@ -485,10 +560,17 @@ mod win_impl {
                     }
                 }
                 WM_KEYDOWN | WM_KEYUP => {
-                    let kc = vk_to_android_keycode(wparam.0 as u32);
+                    let vk = wparam.0 as u32;
+                    if msg == WM_KEYDOWN && vk == 0x7A {
+                        // F11 toggles fullscreen/windowed
+                        toggle_fullscreen(hwnd, st);
+                        return LRESULT(0);
+                    }
+                    let kc = vk_to_android_keycode(vk);
                     if kc != 0 {
                         let action = if msg == WM_KEYDOWN { 1 } else { 0 };
-                        let payload = encode_key_event(action, kc, 0, 0);
+                        let meta = current_metastate();
+                        let payload = encode_key_event(action, kc, meta, 0);
                         if let Ok(mut s) = st.ctrl.lock() {
                             let _ = write_frame(&mut *s, MSG_KEY_EVENT, &payload);
                         }

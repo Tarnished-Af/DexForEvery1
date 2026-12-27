@@ -54,10 +54,27 @@ export default function App() {
   const [port, setPort] = useState(
     () => Number(localStorage.getItem("dex4e1_port")) || 27183
   );
-  const [presetIdx, setPresetIdx] = useState(0);
-  const [fps, setFps] = useState(60);
-  const [codec, setCodec] = useState<CodecId>("h265");
-  const [bitrateMbps, setBitrateMbps] = useState(30);
+  const [presetIdx, setPresetIdx] = useState(
+    () => Number(localStorage.getItem("dex4e1_preset")) || 0
+  );
+  const [customWidth, setCustomWidth] = useState(
+    () => Number(localStorage.getItem("dex4e1_cw")) || 1920
+  );
+  const [customHeight, setCustomHeight] = useState(
+    () => Number(localStorage.getItem("dex4e1_ch")) || 1080
+  );
+  const [customDpi, setCustomDpi] = useState(
+    () => Number(localStorage.getItem("dex4e1_cdpi")) || 160
+  );
+  const [fps, setFps] = useState(
+    () => Number(localStorage.getItem("dex4e1_fps")) || 60
+  );
+  const [codec, setCodec] = useState<CodecId>(
+    () => (localStorage.getItem("dex4e1_codec") as CodecId) || "h265"
+  );
+  const [bitrateMbps, setBitrateMbps] = useState(
+    () => Number(localStorage.getItem("dex4e1_bitrate")) || 30
+  );
   const [audio, setAudio] = useState(true);
   const [screenOff, setScreenOff] = useState(true);
   const [fullscreen, setFullscreen] = useState(true);
@@ -95,6 +112,26 @@ export default function App() {
   }, [manualHost]);
 
   useEffect(() => {
+    localStorage.setItem("dex4e1_preset", String(presetIdx));
+    localStorage.setItem("dex4e1_cw", String(customWidth));
+    localStorage.setItem("dex4e1_ch", String(customHeight));
+    localStorage.setItem("dex4e1_cdpi", String(customDpi));
+    localStorage.setItem("dex4e1_fps", String(fps));
+    localStorage.setItem("dex4e1_codec", codec);
+    localStorage.setItem("dex4e1_bitrate", String(bitrateMbps));
+  }, [presetIdx, customWidth, customHeight, customDpi, fps, codec, bitrateMbps]);
+
+  const activeRes =
+    presetIdx === -1
+      ? {
+          width: Math.max(640, Math.min(3840, customWidth || 1920)),
+          height: Math.max(480, Math.min(2160, customHeight || 1080)),
+          dpi: Math.max(120, Math.min(480, customDpi || 160)),
+        }
+      : PRESETS[presetIdx] || PRESETS[0];
+  const activeFps = Math.max(30, Math.min(120, fps || 60));
+
+  useEffect(() => {
     let unlistenDevices: (() => void) | undefined;
     let unlistenSession: (() => void) | undefined;
 
@@ -102,8 +139,10 @@ export default function App() {
       (fn) => (unlistenDevices = fn)
     );
     listen<SessionState>("dex4e1://session", (e) => {
-      setSession(e.payload);
-      if (e.payload.connected) setTab("session");
+      setSession((prev) => {
+        if (!prev.connected && e.payload.connected) setTab("session");
+        return e.payload;
+      });
     }).then((fn) => (unlistenSession = fn));
 
     invoke<DiscoveredDevice[]>("list_devices").then(setDevices).catch(() => {});
@@ -122,14 +161,13 @@ export default function App() {
     }
     setBusy(true);
     setErrorMsg("");
-    const preset = PRESETS[presetIdx];
     const cfg: ConnectConfig = {
       host: targetHost.trim(),
       port: targetPort,
-      width: preset.width,
-      height: preset.height,
-      dpi: preset.dpi,
-      fps,
+      width: activeRes.width,
+      height: activeRes.height,
+      dpi: activeRes.dpi,
+      fps: activeFps,
       codec,
       bitrate_mbps: bitrateMbps,
       audio,
@@ -386,7 +424,7 @@ export default function App() {
                   <div className="flex justify-between">
                     <span>Stream</span>
                     <span className="font-mono text-[var(--fg)]">
-                      {PRESETS[presetIdx].width}×{PRESETS[presetIdx].height} · {fps} fps
+                      {activeRes.width}×{activeRes.height} · {activeFps} fps
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -497,8 +535,47 @@ export default function App() {
                         {p.label}
                       </option>
                     ))}
+                    <option value={-1}>Custom...</option>
                   </select>
                 </div>
+
+                {presetIdx === -1 && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[var(--muted)] block">Width</span>
+                      <input
+                        type="number"
+                        min={640}
+                        max={3840}
+                        value={customWidth}
+                        onChange={(e) => setCustomWidth(Number(e.target.value))}
+                        className="w-full px-2 py-1.5 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border)] font-mono outline-none"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[var(--muted)] block">Height</span>
+                      <input
+                        type="number"
+                        min={480}
+                        max={2160}
+                        value={customHeight}
+                        onChange={(e) => setCustomHeight(Number(e.target.value))}
+                        className="w-full px-2 py-1.5 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border)] font-mono outline-none"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[var(--muted)] block">DPI</span>
+                      <input
+                        type="number"
+                        min={120}
+                        max={480}
+                        value={customDpi}
+                        onChange={(e) => setCustomDpi(Number(e.target.value))}
+                        className="w-full px-2 py-1.5 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border)] font-mono outline-none"
+                      />
+                    </label>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[var(--muted)]">Codec</span>
@@ -513,15 +590,37 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[var(--muted)]">Frame Rate</span>
-                  <select
-                    value={fps}
-                    onChange={(e) => setFps(Number(e.target.value))}
-                    className="px-2.5 py-1.5 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border)] outline-none"
-                  >
-                    <option value={60}>60 fps</option>
-                    <option value={120}>120 fps</option>
-                  </select>
+                  <span className="text-[var(--muted)]">Frame Rate (30–120)</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setFps(60)}
+                      className="px-2 py-1 rounded-lg border border-[var(--border)] cursor-pointer"
+                      style={{
+                        borderColor: fps === 60 ? "var(--accent)" : "var(--border)",
+                      }}
+                    >
+                      60
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFps(120)}
+                      className="px-2 py-1 rounded-lg border border-[var(--border)] cursor-pointer"
+                      style={{
+                        borderColor: fps === 120 ? "var(--accent)" : "var(--border)",
+                      }}
+                    >
+                      120
+                    </button>
+                    <input
+                      type="number"
+                      min={30}
+                      max={120}
+                      value={fps}
+                      onChange={(e) => setFps(Number(e.target.value))}
+                      className="w-16 px-2 py-1 rounded-lg bg-[var(--surface-elevated)] border border-[var(--border)] font-mono outline-none text-center"
+                    />
+                  </div>
                 </div>
 
                 <div className="space-y-1">
