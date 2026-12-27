@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { motion } from "framer-motion";
 import {
   Camera,
+  GripVertical,
   Keyboard,
   Maximize2,
   Minimize2,
@@ -72,6 +73,15 @@ export default function TopBar() {
         transition={SPRING}
         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-2xl border border-white/15 bg-[#121620]/85 backdrop-blur-xl shadow-[0_10px_30px_rgba(0,0,0,0.45)] text-xs text-slate-100"
       >
+        {/* Drag Handle (drag anywhere along top edge like MSTSC) */}
+        <div
+          data-tauri-drag-region
+          title="Drag to move bar"
+          className="inline-flex items-center justify-center w-6 h-8 rounded-lg text-slate-400 hover:text-white cursor-grab active:cursor-grabbing"
+        >
+          <GripVertical className="w-3.5 h-3.5 pointer-events-none" />
+        </div>
+
         {/* Pin */}
         <button
           onClick={() => act("pin")}

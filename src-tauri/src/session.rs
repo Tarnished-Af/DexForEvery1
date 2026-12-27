@@ -177,17 +177,20 @@ impl SessionManager {
                 "pin" => {
                     let prev = a.topbar.pinned.load(Ordering::Relaxed);
                     a.topbar.pinned.store(!prev, Ordering::Relaxed);
+                    a.topbar.focus_main_req.store(true, Ordering::Relaxed);
                 }
                 "keys" => {
                     let prev = a.topbar.keys_captured.load(Ordering::Relaxed);
                     let next = !prev;
                     a.topbar.keys_captured.store(next, Ordering::Relaxed);
                     set_hook_capture(next);
+                    a.topbar.focus_main_req.store(true, Ordering::Relaxed);
                 }
                 "audio" => {
                     let prev = a.audio_enabled.load(Ordering::Relaxed);
                     a.audio_enabled.store(!prev, Ordering::Relaxed);
                     a.state.lock().unwrap().audio_active = !prev;
+                    a.topbar.focus_main_req.store(true, Ordering::Relaxed);
                 }
                 "screen" => {
                     let prev = a.screen_off.load(Ordering::Relaxed);
@@ -197,6 +200,7 @@ impl SessionManager {
                         let _ = w.send(MSG_SCREEN_POWER, &[if next { 0 } else { 1 }]);
                     }
                     a.state.lock().unwrap().screen_off = next;
+                    a.topbar.focus_main_req.store(true, Ordering::Relaxed);
                 }
                 "shot" => {
                     a.topbar.screenshot_req.store(true, Ordering::Relaxed);

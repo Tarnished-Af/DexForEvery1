@@ -29,6 +29,7 @@ pub struct TopBarControls {
     pub screenshot_req: AtomicBool,
     pub minimize_req: AtomicBool,
     pub fullscreen_toggle_req: AtomicBool,
+    pub focus_main_req: AtomicBool,
     pub fullscreen_now: AtomicBool,
 }
 
@@ -40,6 +41,7 @@ impl TopBarControls {
             screenshot_req: AtomicBool::new(false),
             minimize_req: AtomicBool::new(false),
             fullscreen_toggle_req: AtomicBool::new(false),
+            focus_main_req: AtomicBool::new(false),
             fullscreen_now: AtomicBool::new(initial_fullscreen),
         }
     }
@@ -139,7 +141,7 @@ mod win_impl {
         CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
         GetWindowLongPtrW, GetWindowRect, LoadCursorW, PeekMessageW, RegisterClassW, SetCursor,
-        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
         UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA,
         HHOOK, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN,
         SM_CYSCREEN, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, WH_KEYBOARD_LL,
@@ -350,6 +352,9 @@ mod win_impl {
                     }
 
                     // Handle window commands requested by the Fluent Pill Tauri buttons.
+                    if params.topbar.focus_main_req.swap(false, Ordering::Relaxed) {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
                     if params.topbar.minimize_req.swap(false, Ordering::Relaxed) {
                         let _ = ShowWindow(hwnd, SW_MINIMIZE);
                     }
@@ -357,14 +362,25 @@ mod win_impl {
                         toggle_fullscreen(hwnd, &mut *state_ptr);
                     }
 
-                    // Generous hover zone: middle 50% of screen, top 14px to reveal, 78px to stay open.
+                    // Generous hover zone tracks wherever the user dragged the Fluent Pill.
                     let pinned = params.topbar.pinned.load(Ordering::Relaxed);
                     let mut pt = POINT::default();
                     let in_zone = if GetCursorPos(&mut pt).is_ok() {
-                        let z_left = screen_w / 4;
-                        let z_right = (screen_w * 3) / 4;
-                        let z_bottom = if bar_visible { 78 } else { 14 };
-                        pt.x >= z_left && pt.x <= z_right && pt.y <= z_bottom
+                        let (z_left, z_right, z_top, z_bottom) =
+                            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                                if let Ok(pos) = bar_win.outer_position() {
+                                    let left = (pos.x - 40).max(0);
+                                    let right = (pos.x + BAR_W + 40).min(screen_w);
+                                    let top = (pos.y - 16).max(0);
+                                    let bottom = pos.y + if bar_visible { 80 } else { 20 };
+                                    (left, right, top, bottom)
+                                } else {
+                                    (screen_w / 4, (screen_w * 3) / 4, 0, if bar_visible { 78 } else { 14 })
+                                }
+                            } else {
+                                (screen_w / 4, (screen_w * 3) / 4, 0, if bar_visible { 78 } else { 14 })
+                            };
+                        pt.x >= z_left && pt.x <= z_right && pt.y >= z_top && pt.y <= z_bottom
                     } else {
                         false
                     };
