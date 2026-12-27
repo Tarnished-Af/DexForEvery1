@@ -1,6 +1,6 @@
 use crate::protocol::{
     encode_key_event, encode_mouse_button, encode_mouse_move, encode_mouse_scroll, write_frame,
-    MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE, MSG_MOUSE_SCROLL,
+    MSG_BYE, MSG_KEY_EVENT, MSG_MOUSE_BUTTON, MSG_MOUSE_MOVE, MSG_MOUSE_SCROLL,
 };
 use std::io::Read;
 use std::net::TcpStream;
@@ -74,7 +74,7 @@ mod win_impl {
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetSystemMetrics,
         GetWindowLongPtrW, LoadCursorW, PeekMessageW, RegisterClassW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-        GWLP_STYLE, GWLP_USERDATA, HWND_TOP, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+        GWL_STYLE, GWLP_USERDATA, HWND_TOP, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
         SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
         WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
@@ -487,7 +487,7 @@ mod win_impl {
     unsafe fn toggle_fullscreen(hwnd: HWND, st: &mut WindowState) {
         st.fullscreen = !st.fullscreen;
         if st.fullscreen {
-            SetWindowLongPtrW(hwnd, GWLP_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOP,
@@ -498,7 +498,7 @@ mod win_impl {
                 SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
         } else {
-            SetWindowLongPtrW(hwnd, GWLP_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOP,
@@ -523,6 +523,10 @@ mod win_impl {
             match msg {
                 WM_CLOSE | WM_DESTROY => {
                     st.stop.store(true, Ordering::Relaxed);
+                    if let Ok(mut s) = st.ctrl.lock() {
+                        let _ = write_frame(&mut *s, MSG_BYE, &[]);
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
                 }
                 WM_MOUSEMOVE => {
                     let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
