@@ -133,22 +133,24 @@ mod win_impl {
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-        GetWindowLongPtrW, GetWindowRect, LoadCursorW, PeekMessageW, RegisterClassW, SetCursor,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA,
-        HHOOK, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN,
-        SM_CYSCREEN, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, WH_KEYBOARD_LL,
-        WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-        WS_POPUP, WS_VISIBLE,
+        DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, LoadCursorW, PeekMessageW,
+        PostThreadMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+        SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, HHOOK,
+        HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+        SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, WH_KEYBOARD_LL, WM_CLOSE,
+        WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     const BAR_W: i32 = 700;
@@ -187,6 +189,7 @@ mod win_impl {
     }
 
     static HOOK_MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static HOOK_TOPBAR_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     static HOOK_CAPTURE: AtomicBool = AtomicBool::new(false);
     static HOOK_MOD_BITS: AtomicU32 = AtomicU32::new(0);
     static HOOK_KEY_TX: Mutex<Option<mpsc::SyncSender<[u8; 10]>>> = Mutex::new(None);
@@ -372,10 +375,20 @@ mod win_impl {
             let _ = ShowWindow(hwnd, SW_SHOW);
 
             // Position & show the transparent Fluent Pill Tauri overlay centered at the top.
+            // Mark it WS_EX_NOACTIVATE so showing/clicking the pill does not steal focus from DeX.
+            HOOK_TOPBAR_HWND.store(0, Ordering::Relaxed);
             if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                if let Ok(bh) = bar_win.hwnd() {
+                    let raw = bh.0 as isize;
+                    HOOK_TOPBAR_HWND.store(raw, Ordering::Relaxed);
+                    let bar_hwnd = HWND(raw as *mut c_void);
+                    let ex = GetWindowLongPtrW(bar_hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtrW(bar_hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+                }
                 let x = ((screen_w - BAR_W) / 2).max(0);
                 let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(x, 0)));
                 let _ = bar_win.show();
+                let _ = SetForegroundWindow(hwnd);
             }
 
             let (key_tx, key_rx) = mpsc::sync_channel::<[u8; 10]>(256);
@@ -396,8 +409,26 @@ mod win_impl {
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
             HOOK_MOD_BITS.store(0, Ordering::Relaxed);
             *HOOK_KEY_TX.lock().unwrap() = Some(key_tx);
-            let kb_hook: Option<HHOOK> =
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0).ok();
+
+            // Install WH_KEYBOARD_LL on a dedicated GetMessageW thread with zero rendering/sleep
+            // so Windows never stalls or skips the hook under LowLevelHooksTimeout.
+            let (tid_tx, tid_rx) = mpsc::sync_channel::<u32>(1);
+            let hook_thread = std::thread::spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                let hmod = GetModuleHandleW(None).unwrap_or_default();
+                let kb_hook: Option<HHOOK> =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0).ok();
+                let _ = tid_tx.send(tid);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if let Some(h) = kb_hook {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+            });
+            let hook_tid = tid_rx.recv().unwrap_or(0);
 
             let mut last_frame: Option<BgraFrame> = None;
             let mut bar_visible = true;
@@ -529,11 +560,13 @@ mod win_impl {
                 let _ = bar_win.hide();
             }
 
-            if let Some(h) = kb_hook {
-                let _ = UnhookWindowsHookEx(h);
+            if hook_tid != 0 {
+                let _ = PostThreadMessageW(hook_tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
+            let _ = hook_thread.join();
             HOOK_CAPTURE.store(false, Ordering::Relaxed);
             HOOK_MAIN_HWND.store(0, Ordering::Relaxed);
+            HOOK_TOPBAR_HWND.store(0, Ordering::Relaxed);
             HOOK_MOD_BITS.store(0, Ordering::Relaxed);
             *HOOK_KEY_TX.lock().unwrap() = None;
             let _ = key_thread.join();
@@ -763,9 +796,10 @@ mod win_impl {
 
     unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 && HOOK_CAPTURE.load(Ordering::Relaxed) {
-            let fg = GetForegroundWindow();
+            let fg = GetForegroundWindow().0 as isize;
             let target = HOOK_MAIN_HWND.load(Ordering::Relaxed);
-            if target != 0 && fg.0 as isize == target {
+            let bar = HOOK_TOPBAR_HWND.load(Ordering::Relaxed);
+            if target != 0 && (fg == target || (bar != 0 && fg == bar)) {
                 let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let vk = kb.vkCode;
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;

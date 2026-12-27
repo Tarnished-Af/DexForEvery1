@@ -76,7 +76,7 @@ export default function App() {
     () => Number(localStorage.getItem("dex4e1_bitrate")) || 30
   );
   const [audio, setAudio] = useState(true);
-  const [screenOff, setScreenOff] = useState(true);
+  const [screenOff, setScreenOff] = useState(false);
   const [fullscreen, setFullscreen] = useState(true);
 
   const [busy, setBusy] = useState(false);

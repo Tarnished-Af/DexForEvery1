@@ -36,7 +36,7 @@ export default function TopBar() {
     pinned: false,
     keys_captured: false,
     audio_active: true,
-    screen_off: true,
+    screen_off: false,
     fullscreen: true,
     rtt_ms: 0,
     decoded_fps: 60,
