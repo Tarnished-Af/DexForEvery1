@@ -367,7 +367,7 @@ impl SessionManager {
             None
         };
 
-        let _ = ctrl_reader.set_read_timeout(Some(Duration::from_secs(4)));
+        let _ = ctrl_reader.set_read_timeout(Some(Duration::from_secs(10)));
         if cfg.screen_off {
             let _ = writer.send(MSG_SCREEN_POWER, &[0]);
         }

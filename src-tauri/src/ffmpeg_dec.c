@@ -50,31 +50,15 @@ DexDecoder *dex_dec_create(int is_h264, int dst_w, int dst_h) {
         goto fail;
     }
 
-    // Try hardware D3D11VA decoding first; fall back cleanly to multi-threaded CPU if unavailable.
-    if (av_hwdevice_ctx_create(&d->hw_device, AV_HWDEVICE_TYPE_D3D11VA, NULL, NULL, 0) == 0) {
-        d->ctx->hw_device_ctx = av_buffer_ref(d->hw_device);
-        d->ctx->get_format = get_hw_format;
-        d->using_d3d11va = 1;
-    } else {
-        d->ctx->thread_count = 4;
-        d->using_d3d11va = 0;
-    }
-
+    // Low-latency slice-threaded decode directly in CPU cache (avoids D3D11VA->CPU PCIe readback stall).
+    d->ctx->thread_count = 4;
+    d->ctx->thread_type = FF_THREAD_SLICE;
     d->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    d->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    d->using_d3d11va = 0;
+
     if (avcodec_open2(d->ctx, codec, NULL) < 0) {
-        // Retry pure software if hardware open failed on this GPU/driver.
-        if (d->hw_device) {
-            av_buffer_unref(&d->ctx->hw_device_ctx);
-            av_buffer_unref(&d->hw_device);
-            d->ctx->get_format = NULL;
-            d->using_d3d11va = 0;
-            d->ctx->thread_count = 4;
-            if (avcodec_open2(d->ctx, codec, NULL) < 0) {
-                goto fail;
-            }
-        } else {
-            goto fail;
-        }
+        goto fail;
     }
     return d;
 

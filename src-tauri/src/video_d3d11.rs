@@ -178,6 +178,7 @@ mod win_impl {
         height: u32,
         buttons: u32,
         fullscreen: bool,
+        last_mouse_send: Instant,
         topbar: Arc<TopBarControls>,
         ctrl: Arc<Mutex<CtrlWriter>>,
         stop: Arc<AtomicBool>,
@@ -298,6 +299,7 @@ mod win_impl {
                 height: params.height,
                 buttons: 0,
                 fullscreen: params.fullscreen,
+                last_mouse_send: Instant::now() - Duration::from_millis(20),
                 topbar: params.topbar.clone(),
                 ctrl: params.ctrl_writer.clone(),
                 stop: params.stop.clone(),
@@ -747,6 +749,11 @@ mod win_impl {
                     }
                 }
                 WM_MOUSEMOVE => {
+                    // Coalesce high-polling-rate mice (500-1000 Hz) to 125 Hz (8 ms) so CTRL never backs up.
+                    if st.last_mouse_send.elapsed() < Duration::from_millis(8) {
+                        return LRESULT(0);
+                    }
+                    st.last_mouse_send = Instant::now();
                     let (x, y) = map_coords(hwnd, lparam, st.width, st.height);
                     let payload = encode_mouse_move(x, y, st.buttons);
                     if let Ok(mut w) = st.ctrl.lock() {
