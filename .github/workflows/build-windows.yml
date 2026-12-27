@@ -29,18 +29,21 @@ jobs:
       - name: Download FFmpeg shared dev build (x64)
         shell: pwsh
         run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
           Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
           Expand-Archive -Path ffmpeg.zip -DestinationPath C:\ffmpeg-ext -Force
           $dir = (Get-ChildItem C:\ffmpeg-ext -Directory | Select-Object -First 1).FullName
           "FFMPEG_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Copy-Item "$dir\bin\*.dll" -Destination "src-tauri\" -Force
 
       - name: Install frontend dependencies
         run: npm install
 
       - name: Build Tauri app
         run: npm run tauri build
+
+      - name: Stage FFmpeg DLLs next to binary
+        shell: pwsh
+        run: Copy-Item "$env:FFMPEG_DIR\bin\*.dll" -Destination "src-tauri\target\release\" -Force
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
