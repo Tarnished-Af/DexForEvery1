@@ -79,30 +79,36 @@ mod win_impl {
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
     };
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND,
+    };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
         IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_STRETCH,
         DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-        SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+        FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_SINGLELINE,
+        DT_VCENTER, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW,
-        CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA, HHOOK, HTCLIENT, HWND_TOP,
-        HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOW,
-        SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
-        WS_POPUP, WS_VISIBLE,
+        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA,
+        HHOOK, HTCLIENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
+        PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SW_HIDE, SW_MINIMIZE, SW_SHOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     // Minimal FFmpeg C FFI (linked from FFMPEG_DIR\lib via build.rs).
@@ -111,8 +117,9 @@ mod win_impl {
     const AV_PIX_FMT_BGRA: i32 = 28;
     const SWS_FAST_BILINEAR: i32 = 1;
 
-    const BAR_W: i32 = 560;
-    const BAR_H: i32 = 34;
+    const BAR_W: i32 = 584;
+    const BAR_H: i32 = 38;
+    const BAR_Y: i32 = 8;
 
     #[repr(C)]
     struct AVCodec {
@@ -183,6 +190,7 @@ mod win_impl {
         fullscreen: bool,
         bar_pinned: bool,
         bar_visible: bool,
+        bar_hover_slot: i32,
         bar_last_hover: Instant,
         capture_keys: Arc<AtomicBool>,
         audio_enabled: Arc<AtomicBool>,
@@ -374,12 +382,12 @@ mod win_impl {
 
             let bar_x = (screen_w - BAR_W) / 2;
             let bar_hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 bar_class,
                 w!("DexForEvery1 Bar"),
                 WS_POPUP,
                 bar_x,
-                0,
+                BAR_Y,
                 BAR_W,
                 BAR_H,
                 hwnd,
@@ -388,6 +396,24 @@ mod win_impl {
                 None,
             )
             .unwrap_or_default();
+
+            if !bar_hwnd.0.is_null() {
+                let _ = SetLayeredWindowAttributes(bar_hwnd, COLORREF(0), 224, LWA_ALPHA);
+                let dark: i32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    bar_hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark as *const i32 as *const c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+                let round = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    bar_hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &round as *const _ as *const c_void,
+                    std::mem::size_of_val(&round) as u32,
+                );
+            }
 
             let capture_keys = Arc::new(AtomicBool::new(false));
             let screenshot_req = Arc::new(AtomicBool::new(false));
@@ -401,6 +427,7 @@ mod win_impl {
                 fullscreen: params.fullscreen,
                 bar_pinned: false,
                 bar_visible: true,
+                bar_hover_slot: -1,
                 bar_last_hover: Instant::now(),
                 capture_keys: capture_keys.clone(),
                 audio_enabled: params.audio_enabled.clone(),
@@ -494,7 +521,9 @@ mod win_impl {
         }
         let bar_left = (screen_w - BAR_W) / 2;
         let bar_right = bar_left + BAR_W;
-        let in_trigger = pt.x >= bar_left && pt.x <= bar_right && pt.y <= if st.bar_visible { BAR_H + 6 } else { 6 };
+        let in_trigger = pt.x >= bar_left
+            && pt.x <= bar_right
+            && pt.y <= if st.bar_visible { BAR_Y + BAR_H + 8 } else { 8 };
 
         if in_trigger {
             st.bar_last_hover = Instant::now();
@@ -504,16 +533,22 @@ mod win_impl {
                     st.bar_hwnd,
                     HWND_TOPMOST,
                     bar_left,
-                    0,
+                    BAR_Y,
                     BAR_W,
                     BAR_H,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 let _ = InvalidateRect(st.bar_hwnd, None, true);
             }
-        } else if !st.bar_pinned && st.bar_visible && st.bar_last_hover.elapsed() > Duration::from_millis(2200) {
-            st.bar_visible = false;
-            let _ = ShowWindow(st.bar_hwnd, SW_HIDE);
+        } else {
+            if st.bar_hover_slot != -1 {
+                st.bar_hover_slot = -1;
+                let _ = InvalidateRect(st.bar_hwnd, None, true);
+            }
+            if !st.bar_pinned && st.bar_visible && st.bar_last_hover.elapsed() > Duration::from_millis(2200) {
+                st.bar_visible = false;
+                let _ = ShowWindow(st.bar_hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -639,13 +674,13 @@ mod win_impl {
     unsafe fn current_metastate() -> u32 {
         let mut meta = 0u32;
         if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 1;
+            meta |= 1 | 64; // META_SHIFT_ON | META_SHIFT_LEFT_ON
         }
         if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 2;
+            meta |= 2 | 16; // META_ALT_ON | META_ALT_LEFT_ON
         }
         if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
-            meta |= 4096;
+            meta |= 4096 | 8192; // META_CTRL_ON | META_CTRL_LEFT_ON
         }
         meta
     }
@@ -694,11 +729,13 @@ mod win_impl {
                 // Intercept system keys (Win, Alt+Tab, Alt+F4) so they go straight to Samsung DeX.
                 let is_win = vk == 0x5B || vk == 0x5C;
                 let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                let is_alt_combo = alt_down && (vk == 0x09 || vk == 0x73); // Alt+Tab, Alt+F4
+                let is_alt_combo = alt_down && (vk == 0x09 || vk == 0x73);
                 if (is_win || is_alt_combo) && (down || up) {
                     let kc = vk_to_android_keycode(vk);
                     if kc != 0 {
-                        let meta = current_metastate() | if is_win { 65536 } else { 0 };
+                        let meta = current_metastate()
+                            | if is_win && down { 65536 | 131072 } else { 0 }
+                            | if is_alt_combo { 2 | 16 } else { 0 };
                         let payload = encode_key_event(if down { 1 } else { 0 }, kc, meta, 0);
                         if let Ok(guard) = HOOK_CTRL.lock() {
                             if let Some(ref ctrl) = *guard {
@@ -728,47 +765,100 @@ mod win_impl {
         if !ptr.is_null() {
             let st = &mut *ptr;
             match msg {
+                WM_MOUSEMOVE => {
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let slot = (x / (BAR_W / BAR_SLOTS)).clamp(0, BAR_SLOTS - 1);
+                    if st.bar_hover_slot != slot {
+                        st.bar_hover_slot = slot;
+                        let _ = InvalidateRect(hwnd, None, true);
+                    }
+                    return LRESULT(0);
+                }
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
-                    let bg = CreateSolidBrush(COLORREF(0x00241C16)); // dark One UI slate (BGR)
+                    // Frosted dark glass base (BGR: #161A22) + subtle border
+                    let bg = CreateSolidBrush(COLORREF(0x00221A16));
                     let full = RECT { left: 0, top: 0, right: BAR_W, bottom: BAR_H };
                     FillRect(hdc, &full, bg);
                     let _ = DeleteObject(bg);
 
+                    let font = CreateFontW(
+                        -13,
+                        0,
+                        0,
+                        0,
+                        600,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET.0 as u32,
+                        OUT_DEFAULT_PRECIS.0 as u32,
+                        CLIP_DEFAULT_PRECIS.0 as u32,
+                        CLEARTYPE_QUALITY.0 as u32,
+                        FF_SWISS.0 as u32,
+                        w!("Segoe UI"),
+                    );
+                    let old_font = SelectObject(hdc, font);
+
                     let slot_w = BAR_W / BAR_SLOTS;
+                    let keys_on = HOOK_CAPTURE.load(Ordering::Relaxed);
+                    let aud_on = st.audio_enabled.load(Ordering::Relaxed);
+                    let scr_off = st.screen_off.load(Ordering::Relaxed);
                     let labels = [
-                        if st.bar_pinned { "PIN*" } else { "PIN" },
-                        if HOOK_CAPTURE.load(Ordering::Relaxed) { "KEYS*" } else { "KEYS" },
-                        if st.audio_enabled.load(Ordering::Relaxed) { "AUD" } else { "MUTE" },
-                        if st.screen_off.load(Ordering::Relaxed) { "SCR0" } else { "SCR1" },
-                        "SHOT",
-                        " _ ",
-                        if st.fullscreen { "WIN" } else { "FULL" },
-                        " X ",
+                        if st.bar_pinned { "Pinned" } else { "Pin" },
+                        if keys_on { "Keys On" } else { "Keys" },
+                        if aud_on { "Audio" } else { "Muted" },
+                        if scr_off { "Scr Off" } else { "Scr On" },
+                        "Shot",
+                        "─",
+                        if st.fullscreen { "❐" } else { "□" },
+                        "✕",
                     ];
 
                     SetBkMode(hdc, TRANSPARENT);
                     for (i, label) in labels.iter().enumerate() {
-                        let mut rc = RECT {
-                            left: i as i32 * slot_w,
-                            top: 0,
-                            right: (i as i32 + 1) * slot_w,
-                            bottom: BAR_H,
+                        let left = i as i32 * slot_w + 4;
+                        let right = (i as i32 + 1) * slot_w - 4;
+                        let top = 5;
+                        let bottom = BAR_H - 5;
+                        let active = (i == 0 && st.bar_pinned) || (i == 1 && keys_on);
+                        let hovered = st.bar_hover_slot == i as i32;
+
+                        let pill_color = if i == 7 {
+                            if hovered { Some(COLORREF(0x004444EF)) } else { Some(COLORREF(0x00322E8C)) }
+                        } else if active {
+                            Some(COLORREF(0x00E67525)) // Vibrant One UI blue (BGR)
+                        } else if hovered {
+                            Some(COLORREF(0x003D342C)) // Subtle glass hover highlight
+                        } else {
+                            None
                         };
-                        if i == 7 {
-                            let red = CreateSolidBrush(COLORREF(0x003B2A9E));
-                            FillRect(hdc, &rc, red);
-                            let _ = DeleteObject(red);
-                        } else if (i == 0 && st.bar_pinned) || (i == 1 && HOOK_CAPTURE.load(Ordering::Relaxed)) {
-                            let blue = CreateSolidBrush(COLORREF(0x00C35912)); // One UI blue (BGR)
-                            FillRect(hdc, &rc, blue);
-                            let _ = DeleteObject(blue);
+
+                        if let Some(c) = pill_color {
+                            let brush = CreateSolidBrush(c);
+                            let pen = CreatePen(PS_SOLID, 1, c);
+                            let old_b = SelectObject(hdc, brush);
+                            let old_p = SelectObject(hdc, pen);
+                            let _ = RoundRect(hdc, left, top, right, bottom, 10, 10);
+                            SelectObject(hdc, old_b);
+                            SelectObject(hdc, old_p);
+                            let _ = DeleteObject(brush);
+                            let _ = DeleteObject(pen);
                         }
-                        SetTextColor(hdc, COLORREF(0x00F5F5F5));
+
+                        let text_color = if active || hovered || i == 7 {
+                            COLORREF(0x00FFFFFF)
+                        } else {
+                            COLORREF(0x00D8DEE9)
+                        };
+                        SetTextColor(hdc, text_color);
+                        let mut rc = RECT { left, top, right, bottom };
                         let mut wide: Vec<u16> = label.encode_utf16().collect();
                         DrawTextW(hdc, &mut wide, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     }
+                    SelectObject(hdc, old_font);
+                    let _ = DeleteObject(font);
                     let _ = EndPaint(hwnd, &ps);
                     return LRESULT(0);
                 }
