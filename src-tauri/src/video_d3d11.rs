@@ -136,16 +136,17 @@ mod win_impl {
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
-        LoadCursorW, PeekMessageW, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-        SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW,
-        CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA, HHOOK, HTCLIENT, HWND_TOP,
-        IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
-        SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, WH_KEYBOARD_LL, WM_CLOSE, WM_DESTROY, WM_DROPFILES,
-        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+        GetWindowLongPtrW, GetWindowRect, LoadCursorW, PeekMessageW, RegisterClassW, SetCursor,
+        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+        UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, GWLP_USERDATA,
+        HHOOK, HTCLIENT, HWND_TOP, IDC_ARROW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, SM_CXSCREEN,
+        SM_CYSCREEN, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, WH_KEYBOARD_LL,
+        WM_CLOSE, WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WS_POPUP, WS_VISIBLE,
     };
 
     const BAR_W: i32 = 700;
@@ -306,6 +307,9 @@ mod win_impl {
             let _ = ShowWindow(hwnd, SW_SHOW);
 
             // Position & show the transparent Fluent Pill Tauri overlay centered at the top.
+            if cursor_clipped {
+                let _ = ClipCursor(None);
+            }
             if let Some(bar_win) = params.app.get_webview_window("topbar") {
                 let x = ((screen_w - BAR_W) / 2).max(0);
                 let _ = bar_win.set_position(Position::Physical(PhysicalPosition::new(x, 0)));
@@ -321,6 +325,7 @@ mod win_impl {
             let mut bar_visible = true;
             let mut bar_last_hover = Instant::now();
             let mut last_emit = Instant::now();
+            let mut cursor_clipped = false;
 
             if let Some((_dev, ctx, swap)) = create_d3d11(hwnd, params.width, params.height) {
                 let mut msg = MSG::default();
@@ -328,6 +333,21 @@ mod win_impl {
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                    }
+
+                    // Input Lock: clip mouse inside DeX window while Keys=ON & window is focused.
+                    let want_clip = HOOK_CAPTURE.load(Ordering::Relaxed)
+                        && GetForegroundWindow() == hwnd
+                        && !bar_visible;
+                    if want_clip && !cursor_clipped {
+                        let mut rc = RECT::default();
+                        if GetWindowRect(hwnd, &mut rc).is_ok() {
+                            let _ = ClipCursor(Some(&rc));
+                            cursor_clipped = true;
+                        }
+                    } else if !want_clip && cursor_clipped {
+                        let _ = ClipCursor(None);
+                        cursor_clipped = false;
                     }
 
                     // Handle window commands requested by the Fluent Pill Tauri buttons.
@@ -356,14 +376,20 @@ mod win_impl {
                         if !bar_visible {
                             bar_visible = true;
                             changed = true;
-                            if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                            if cursor_clipped {
+                let _ = ClipCursor(None);
+            }
+            if let Some(bar_win) = params.app.get_webview_window("topbar") {
                                 let _ = bar_win.show();
                             }
                         }
                     } else if bar_visible && bar_last_hover.elapsed() > Duration::from_millis(1800) {
                         bar_visible = false;
                         changed = true;
-                        if let Some(bar_win) = params.app.get_webview_window("topbar") {
+                        if cursor_clipped {
+                let _ = ClipCursor(None);
+            }
+            if let Some(bar_win) = params.app.get_webview_window("topbar") {
                             let _ = bar_win.hide();
                         }
                     }
@@ -410,6 +436,9 @@ mod win_impl {
                 }
             }
 
+            if cursor_clipped {
+                let _ = ClipCursor(None);
+            }
             if let Some(bar_win) = params.app.get_webview_window("topbar") {
                 let _ = bar_win.hide();
             }
@@ -653,22 +682,18 @@ mod win_impl {
                 let vk = kb.vkCode;
                 let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
                 let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
-                // Ctrl+Alt+Pause/Break releases keybind capture immediately.
-                if down && vk == 0x13 && (current_metastate() & (2 | 4096)) == (2 | 4096) {
+                // Ctrl+Alt+Pause/Break or ScrollLock releases Input Lock immediately.
+                if down && (vk == 0x91 || (vk == 0x13 && (current_metastate() & (2 | 4096)) == (2 | 4096))) {
                     HOOK_CAPTURE.store(false, Ordering::Relaxed);
+                    let _ = ClipCursor(None);
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
-                let is_win = vk == 0x5B || vk == 0x5C;
-                let win_down = (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                    || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
-                let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                let is_alt_combo = alt_down && (vk == 0x09 || vk == 0x73);
-                if (is_win || win_down || is_alt_combo) && (down || up) {
+                // In Input Lock mode, forward ALL keys (down & up) straight to UhidKeyboard
+                // so modifiers (Alt, Ctrl, Win) never desync or get stuck.
+                if down || up {
                     let kc = vk_to_android_keycode(vk);
                     if kc != 0 {
-                        let meta = current_metastate()
-                            | if (is_win || win_down) && down { 65536 | 131072 } else { 0 }
-                            | if is_alt_combo { 2 | 16 } else { 0 };
+                        let meta = current_metastate();
                         let payload = encode_key_event(if down { 1 } else { 0 }, kc, meta, 0);
                         if let Ok(guard) = HOOK_CTRL.lock() {
                             if let Some(ref ctrl) = *guard {
@@ -719,6 +744,9 @@ mod win_impl {
                         send_dropped_files(paths, st.ctrl.clone(), st.stop.clone());
                     }
                     return LRESULT(0);
+                }
+                WM_KILLFOCUS => {
+                    let _ = ClipCursor(None);
                 }
                 WM_CLOSE | WM_DESTROY => {
                     st.stop.store(true, Ordering::Relaxed);
