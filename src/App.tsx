@@ -756,7 +756,7 @@ export default function App() {
                     </div>
                   </div>
                   <div className="text-[11px] text-[var(--muted)]">
-                    Releases mouse &amp; key capture and opens the top bar (Ctrl+Alt+Pause always works as fallback).
+                    Click inside DeX to grab mouse &amp; system keys; press Release Key or switch windows to release. Ctrl+Alt+Pause always works as fallback.
                   </div>
                 </div>
 

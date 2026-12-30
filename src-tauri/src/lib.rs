@@ -5,7 +5,7 @@ mod discovery;
 mod protocol;
 mod session;
 mod tokens;
-mod video_d3d11;
+mod viewer;
 
 use discovery::{list_active, start_discovery, DeviceMap, DiscoveredDevice};
 use session::{ConnectConfig, ConnectResult, SessionManager, SessionState};
@@ -19,62 +19,66 @@ fn list_devices(devices: State<'_, DeviceMap>) -> Vec<DiscoveredDevice> {
 }
 
 #[tauri::command]
-fn get_session_state(mgr: State<'_, SessionManager>) -> SessionState {
+fn get_session_state(mgr: State<'_, Arc<SessionManager>>) -> SessionState {
     mgr.get_state()
 }
 
 #[tauri::command]
-fn connect_dex(
+async fn connect_dex(
     app: AppHandle,
-    mgr: State<'_, SessionManager>,
+    mgr: State<'_, Arc<SessionManager>>,
     config: ConnectConfig,
 ) -> ConnectResult {
-    mgr.connect(app, config)
+    let mgr = Arc::clone(mgr.inner());
+    match tauri::async_runtime::spawn_blocking(move || mgr.connect(app, config)).await {
+        Ok(res) => res,
+        Err(e) => ConnectResult {
+            status: "error".into(),
+            message: format!("Connection task failed: {e}"),
+        },
+    }
 }
 
 #[tauri::command]
-fn disconnect_dex(mgr: State<'_, SessionManager>) {
-    mgr.disconnect();
+async fn disconnect_dex(mgr: State<'_, Arc<SessionManager>>) {
+    let mgr = Arc::clone(mgr.inner());
+    let _ = tauri::async_runtime::spawn_blocking(move || mgr.disconnect()).await;
 }
 
 #[tauri::command]
-fn set_phone_screen_off(mgr: State<'_, SessionManager>, off: bool) {
+fn set_phone_screen_off(mgr: State<'_, Arc<SessionManager>>, off: bool) {
     mgr.set_screen_off(off);
 }
 
 #[tauri::command]
-fn set_audio_enabled(mgr: State<'_, SessionManager>, enabled: bool) {
+fn set_audio_enabled(mgr: State<'_, Arc<SessionManager>>, enabled: bool) {
     mgr.set_audio_enabled(enabled);
 }
 
 #[tauri::command]
-fn request_keyframe(mgr: State<'_, SessionManager>) {
+fn request_keyframe(mgr: State<'_, Arc<SessionManager>>) {
     mgr.request_keyframe();
 }
 
 #[tauri::command]
-fn clear_saved_tokens(mgr: State<'_, SessionManager>) {
+fn clear_saved_tokens(mgr: State<'_, Arc<SessionManager>>) {
     mgr.clear_tokens();
 }
 
 #[tauri::command]
-fn topbar_action(mgr: State<'_, SessionManager>, action: String) {
-    mgr.topbar_action(&action);
-}
-
-#[tauri::command]
 fn set_release_keybind(vk: u32, mods: u32) {
-    video_d3d11::set_release_keybind(vk, mods);
+    viewer::set_release_keybind(vk, mods);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let devices: DeviceMap = Arc::new(Mutex::new(HashMap::new()));
     let devices_setup = devices.clone();
+    let session_mgr = Arc::new(SessionManager::new());
 
     tauri::Builder::default()
         .manage(devices)
-        .manage(SessionManager::new())
+        .manage(session_mgr)
         .setup(move |app| {
             start_discovery(app.handle().clone(), devices_setup);
             Ok(())
@@ -88,7 +92,6 @@ pub fn run() {
             set_audio_enabled,
             request_keyframe,
             clear_saved_tokens,
-            topbar_action,
             set_release_keybind,
         ])
         .run(tauri::generate_context!())

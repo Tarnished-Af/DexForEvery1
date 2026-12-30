@@ -64,9 +64,3 @@ body,
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
-
-html.topbar-transparent,
-html.topbar-transparent body,
-html.topbar-transparent #root {
-  background: transparent !important;
-}
