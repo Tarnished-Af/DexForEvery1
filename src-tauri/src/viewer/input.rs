@@ -444,7 +444,7 @@ pub mod win {
             }
             let mouse = raw.data.mouse;
             // Only accumulate relative mouse motion (ignore absolute touch/tablet packets).
-            if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE_FLAG) != 0 {
+            if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE_FLAG) != 0 {
                 return;
             }
             if mouse.lLastX != 0 || mouse.lLastY != 0 {

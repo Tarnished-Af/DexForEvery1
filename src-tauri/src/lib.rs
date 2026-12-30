@@ -28,21 +28,22 @@ async fn connect_dex(
     app: AppHandle,
     mgr: State<'_, Arc<SessionManager>>,
     config: ConnectConfig,
-) -> ConnectResult {
+) -> Result<ConnectResult, String> {
     let mgr = Arc::clone(mgr.inner());
     match tauri::async_runtime::spawn_blocking(move || mgr.connect(app, config)).await {
-        Ok(res) => res,
-        Err(e) => ConnectResult {
+        Ok(res) => Ok(res),
+        Err(e) => Ok(ConnectResult {
             status: "error".into(),
             message: format!("Connection task failed: {e}"),
-        },
+        }),
     }
 }
 
 #[tauri::command]
-async fn disconnect_dex(mgr: State<'_, Arc<SessionManager>>) {
+async fn disconnect_dex(mgr: State<'_, Arc<SessionManager>>) -> Result<(), String> {
     let mgr = Arc::clone(mgr.inner());
     let _ = tauri::async_runtime::spawn_blocking(move || mgr.disconnect()).await;
+    Ok(())
 }
 
 #[tauri::command]
